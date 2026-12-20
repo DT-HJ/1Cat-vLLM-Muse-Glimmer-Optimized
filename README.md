@@ -2,6 +2,8 @@
 
 > **Research fork notice:** This repository is a focused optimization research fork of [1CatAI/1Cat-vLLM (1CatRT V2)](https://github.com/1CatAI/1Cat-vLLM) built on upstream commit `1232761c4a` (Apache-2.0). Its goal is to serve **Muse Glimmer 1.5 (QAD)** natively in its trained format (**NVFP4 weights + NVFP4 KV cache**) on **NVIDIA Tesla V100 (SM70)** GPUs with 1Mi context and DFlash-2 speculative decoding. The original 1CatRT README is preserved below unchanged.
 
+> **Related research:** [omlx-qwen4-35b-a3b-muse-glimmer-1.5-optimized](https://github.com/DT-HJ/omlx-qwen4-35b-a3b-muse-glimmer-1.5-optimized) — the same QAT/QAD-native approach for Qwen4-35B-A3B and Muse Glimmer 1.5 on Apple Silicon (M5) Macs.
+
 ## Key Optimizations
 
 | Area | Summary |
