@@ -1,3 +1,66 @@
+# 1Cat-vLLM-Muse-Glimmer-Optimized
+
+> **Research fork notice:** This repository is a focused optimization research fork of [1CatAI/1Cat-vLLM (1CatRT V2)](https://github.com/1CatAI/1Cat-vLLM) built on upstream commit `1232761c4a` (Apache-2.0). Its goal is to serve **Muse Glimmer 1.5 (QAD)** natively in its trained format (**NVFP4 weights + NVFP4 KV cache**) on **NVIDIA Tesla V100 (SM70)** GPUs with 1Mi context and DFlash-2 speculative decoding. The original 1CatRT README is preserved below unchanged.
+
+## Key Optimizations
+
+| Area | Summary |
+| --- | --- |
+| **PCIe P2P collectives** | Opt-in PCIe P2P group formation without native atomics (`ONECAT_ALLOW_PCIE_P2P=1`). |
+| **NVFP4 QPN2 GEMV K specializations** | Compile-time K specializations for Muse Glimmer hidden/MLP dimensions (`M <= 8`). |
+| **Perception encoder & HMMA SDPA** | Pure-SM70 Muse Glimmer vision tower with tensor-core varlen SDPA for `head_dim = 96` (`vision_sdpa_d96_hmma.cuh`, 59× micro speedup; max-image E2E `33.5 s -> 4.3 s`). |
+| **Hybrid KV cache (SWA rings)** | Opt-in `ONECAT_GLIMMER_HYBRID_KV=1`: global paged pool (13 layers) + per-sequence FP16 SWA modulo rings (39 layers) with DFlash-2 drafter KV stored in the same ring pool. |
+| **NVFP4 KV cache & compact staging** | Official NVFP4 planar KV (e2m1 + E4M3 block scales) for global layers, FP8 E4M3 drafter KV, bit-identical `prmt`/`hmul2` register expansion (`nvfp4_kv_expand.cuh`), direct NVFP4 read in decode/verify (`128K` decode `+10%`), opt-in direct prefill (`ONECAT_GLIMMER_NVFP4_DIRECT_PREFILL=1`), and fixed-size compact FP16 prefill staging (`ONECAT_GLIMMER_NVFP4_STAGE_TOKENS`, default `393,216`). |
+| **Overlapped TP2 prefill (DMA AR)** | Two-micro-batch overlapped single-sequence prefill (`layers_overlap.rs`) using copy-engine DMA all-reduce (`dma_allreduce.cu`), DFlash-2 target-hidden taps, and `ONECAT_PP1_STALL_MS`. |
+| **Prefill attention (`d128_v2` / `d128_v5`)** | Volta HMMA884 `head_dim = 128` paged prefill kernels: `v2` (2.2× vs reference) and `v5` (`<8,3,1>`, 92 KB smem, 250 regs, 0 spill, separate K/V with 32-col streaming P buffer; `55.2 -> 60.0 TFLOPS`, `+8.6%`). |
+| **Chunk-coupled memory decoupling** | Sub-chunks DFlash-2 `d_aux_cat`/`d_ctx_hidden`/`d_draft_{k,v}` at `ctx_chunk_cap = 2048`, keeps tail-2048 `d_aux_taps` for single-sequence prefills above cap, and uses heterogeneous SWA rings (1 big + 10 small + 1-block dummy) with live-tail migration and `bind_slot` fallback. Lifts `PREFILL_CHUNK=16384` (MTP K=7, 1Mi) pool from `2.22M -> 5.29M` tokens. |
+| **Streaming & prefix-cache probe** | Fixes leading `<|` buffering in the `muse_glimmer` SSE stream parser and adds `/prefix_cache_identity`, `/prefix_cache_render`, and read-only `/prefix_cache_probe` (`ONECAT_PREFIX_PROBE_TIMEOUT_MS`, default `30 ms`). |
+| **KL verification tool** | Full-vocab prefill logit dump CLI hook for KL divergence gating. |
+
+## Measured Performance (V100 SM70, TP2)
+
+Measurement conditions: **TP2** on **2 × Tesla V100-PCIE-32GB (SM70, PCIe PIX, no NVLink)**, `ONECAT_ALLOW_PCIE_P2P=1`, `ONECAT_GLIMMER_HYBRID_KV=1`, `ONECAT_GLIMMER_KV_HEADROOM_MIB=128`, `ONECAT_PP1_STALL_MS=500`, NVFP4 weights + NVFP4 KV (hybrid SWA FP16 ring), 1Mi max context, `onecat bench`.
+
+| Metric | `PREFILL_CHUNK=6144` (`d128_v2`) | `PREFILL_CHUNK=16384` (`d128_v5`, decoupled) | Delta |
+| --- | ---: | ---: | ---: |
+| **KV pool (MTP K=7, 1Mi)** | 5,088,064 tokens | **5,284,832–5,285,952 tokens** | **+3.9%** |
+| **Prefill 2K** (MTP OFF) | 1,943.6 tok/s | 1,941.0 tok/s | −0.1% |
+| **Prefill 8K** (MTP OFF) | 2,619.6 tok/s | **2,911.4 tok/s** | **+11.1%** |
+| **Prefill 32K** (MTP OFF) | 2,642.2 tok/s | **2,818.4 tok/s** | **+6.7%** |
+| **Prefill 128K** (MTP OFF) | 2,089.6 tok/s (62.73 s) | **2,264.5 tok/s** (57.88 s) | **+8.4%** |
+| **Prefill 256K** (MTP OFF) | 1,631.6 tok/s (160.67 s) | **1,798.3 tok/s** (145.77 s) | **+10.2%** |
+| **Decode 2K / 128K / 256K** (MTP OFF) | 76.7 / 67.6 / 60.6 tok/s | 76.7 / 67.4 / 60.4 tok/s | 0.0% / −0.3% / −0.3% |
+| **Prefill 2K / 8K / 32K / 128K / 256K** (MTP K=7, 1 run) | TBD | 2,052.8 / 2,894.4 / 2,796.7 / 2,254.8 / 1,793.3 tok/s | — |
+| **Decode 2K / 8K / 32K / 128K / 256K** (MTP K=7, 1 run) | TBD | 286.1 / 314.1 / 295.2 / 240.4 / 158.8 tok/s (accept 6.00 / 6.20 / 6.20 / 6.20 / 5.17) | — |
+
+## Model
+
+| Model | Checkpoint | Notes |
+| --- | --- | --- |
+| **Muse Glimmer 1.5 (30B, NVFP4 QAD)** | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Official NVFP4 weights + NVFP4 KV scheme |
+| **DFlash-2 drafter** | TBD (companion `*-assistant` checkpoint) | `K = 7`, FP8 E4M3 KV in SWA ring pool |
+| **Vision encoder** | TBD (companion `*-vision` checkpoint) | Up to 8 images/request, `head_dim = 96` HMMA SDPA |
+
+## Quality & Verification
+
+- **KL divergence (NVFP4 KV, 32K × 3 vs FP32 teacher):** mean **`0.03038`**, p99 **`0.3095`**, top-1 agreement **`93.57%`**.
+- **Functional & stress gates (TP2, `PREFILL_CHUNK=16384`, MTP K=7, 1Mi):**
+  - Greedy output equality vs `chunk=6144`/`d128_v2`: **4/4 exact match** (including reasoning content).
+  - Multi-turn prefix cache & continuation: **PASS** (99.3–99.95% cached tokens).
+  - Needle-in-a-haystack 134K (10% / 50% / 90% depth): **3/3 PASS** (`2,226–2,405 tok/s`).
+  - Tool calling, vision, reasoning streaming, concurrency `1/2/4/8`, and `54K + 4×` concurrent stress: **PASS (0 errors, 0 OOM)**.
+
+## Build & Requirements
+
+- **Hardware:** NVIDIA Tesla V100 (SM70, 32 GB × 2 for TP2; CUDA 12.8).
+- **Toolchain:** Rust 2024 toolchain, CMake, CUDA 12.8 toolkit (`1cat-vllm-cuda128-devel:v1.2.2-c1` container recommended).
+- **Build:**
+  1. Build `lib1cat_sm70.so` with CMake targeting `sm_70` (`csrc/sm70`).
+  2. Build the Rust runtime: `cargo build --release --bin onecat` (inside `crates/`).
+  3. Launch with `ONECAT_ALLOW_PCIE_P2P=1 ONECAT_GLIMMER_HYBRID_KV=1 ONECAT_GLIMMER_KV_HEADROOM_MIB=128 ONECAT_PP1_STALL_MS=500`, `--kv-codec nvfp4 --mtp-steps 7 --max-context 1048576 --prefill-chunk 16384`.
+
+---
+
 <pre align="center">
  ▄    ▄    ▄   ▄▄       ▄  ▄▄▄  ▄▄▄▄▄
 █▀█▄▄█▀█  ▀█  █▀ ▀ ▄▄  ▄█▄ █  █   █&#32;&#32;
