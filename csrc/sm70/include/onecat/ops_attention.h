@@ -55,13 +55,15 @@ OnecatStatus onecat_qk_norm_rope_kv_write(const OnecatQkNormRopeKvDesc* desc,
 
 // Expands the NVFP4 KV blocks referenced by `block_table` (rows trimmed to
 // `seq_lens`) into FP16 `out_k`/`out_v` laid out like an FP16 paged cache with
-// the same block ids.
+// the same block ids, or (`out_table != NULL`) into a compact staging area of
+// `stage_cap_blocks` blocks addressed through the block table written to `out_table`.
 OnecatStatus onecat_kv_nvfp4_dequant(
     const void* k_cache, const void* v_cache, const void* k_scales,
     const void* v_scales, const int32_t* block_table, const int32_t* seq_lens,
     void* out_k, void* out_v, int32_t num_seqs, int32_t max_blocks_per_seq,
     int32_t block_size, int32_t num_kv_heads, int32_t head_dim,
-    int32_t grid_blocks, OnecatStream stream);
+    int32_t grid_blocks, int32_t* out_table, int32_t stage_stride,
+    int32_t stage_cap_blocks, OnecatStream stream);
 
 typedef struct OnecatQkNormMropeKvDesc {
   void* q;  // [num_tokens, num_q_heads, head_dim] FP16 (in-place norm+mrope)

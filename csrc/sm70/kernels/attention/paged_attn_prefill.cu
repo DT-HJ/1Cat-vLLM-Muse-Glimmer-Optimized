@@ -450,6 +450,15 @@ OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc, int cur_dev,
       }
       return launch_paged_prefill_codec<ONECAT_KV_FP16>(desc, cur_dev,
                                                         cu_stream);
+    case ONECAT_KV_NVFP4_PLANAR:
+      if (desc->head_dim != 128 || desc->block_size != 16) {
+        onecat::detail::set_last_error(
+            "onecat_paged_attention(prefill): NVFP4 KV requires head_dim==128, block_size==16");
+        return ONECAT_ERR_UNSUPPORTED;
+      }
+      return (desc->max_q_len >= 128)
+                 ? launch_paged_prefill_d128_v2<8, 2, true>(desc, cu_stream)
+                 : launch_paged_prefill_d128_v2<4, 2, true>(desc, cu_stream);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
       return launch_paged_prefill_codec<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
           desc, cur_dev, cu_stream);

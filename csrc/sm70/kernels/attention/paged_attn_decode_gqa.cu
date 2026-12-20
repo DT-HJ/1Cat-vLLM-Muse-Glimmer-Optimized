@@ -2,37 +2,10 @@
 // 1Cat-vLLM 2.0.0 — L2 Attention: Grouped GQA HMMA884 Split-K Decode/Verify
 // (head_dim = 64, 128; FP16 / INT8 / FP8 KV). Zero getenv, lmem == 0.
 
+#include "nvfp4_kv_expand.cuh"
 #include "paged_attn_common.cuh"
 
 namespace {
-
-// NVFP4 planar KV (e2m1 codes + one E4M3 scale per 16 elements, unit global scale) expanded in
-// registers while filling the FP16 smem tile, so decode/verify skips the FP16 staging pool.
-__device__ __forceinline__ float nvfp4_e2m1_f32(uint32_t code) {
-  constexpr float kLut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-  const float v = kLut[code & 7u];
-  return (code & 8u) ? -v : v;
-}
-
-__device__ __forceinline__ float nvfp4_e4m3_scale_f32(uint8_t b) {
-  const uint32_t e = (b >> 3) & 0xFu;
-  const uint32_t m = b & 0x7u;
-  return (e == 0u) ? static_cast<float>(m) * (1.0f / 512.0f)
-                   : (1.0f + static_cast<float>(m) * 0.125f) *
-                         exp2f(static_cast<float>(static_cast<int>(e) - 7));
-}
-
-__device__ __forceinline__ uint4 nvfp4_expand8(uint32_t w, float scale) {
-  uint32_t o[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const uint32_t byte = (w >> (8 * i)) & 0xFFu;
-    const __half2 h2 = __floats2half2_rn(nvfp4_e2m1_f32(byte & 0xFu) * scale,
-                                         nvfp4_e2m1_f32(byte >> 4) * scale);
-    o[i] = *reinterpret_cast<const uint32_t*>(&h2);
-  }
-  return make_uint4(o[0], o[1], o[2], o[3]);
-}
 
 // head_dim == 128, 128 threads: same smem layout as the FP16 burst loader in
 // load_kv_chunk_to_smem. `s_slot_head` indexes (slot * kv_heads + head); a head row is 8 scale

@@ -334,8 +334,19 @@ pub(super) fn attention_rows(
     // 2c. Gated PagedAttention (`sigmoid(gate) * attn_out`) with per-layer sliding window.
     // NVFP4 global layers are expanded into the FP16 staging pool first (same block ids).
     let nvfp4 = arena.kv_codec_kind == KvCodecKind::Nvfp4Planar;
-    // Decode/verify steps read the NVFP4 cache directly; prefill still expands into the staging pool.
-    let nvfp4_direct = nvfp4 && max_q_len <= 8 && !nvfp4_direct_disabled();
+    // Decode and verify read the NVFP4 cache directly. Prefill expands into the FP16 staging pool
+    // unless `ONECAT_GLIMMER_NVFP4_DIRECT_PREFILL=1` (no pool; slower long-context prefill, see plan).
+    // Prefill is staged through a compact FP16 area (sequence-major, not pool-indexed) while the
+    // step's KV fits in it; larger steps read the NVFP4 cache directly (correct, ~7% slower).
+    let grid_blocks_stage = (max_kv_len.max(0) as usize).div_ceil(arena.block_size as usize);
+    let stage_ok = nvfp4
+        && max_q_len > 8
+        && !nvfp4_direct_prefill()
+        && sh.kv_stage.is_some()
+        && sh.kv_stage_table.is_some()
+        && (num_seqs.max(0) as usize) * grid_blocks_stage <= sh.kv_stage_blocks;
+    let nvfp4_direct = nvfp4 && !stage_ok;
+    let mut att_blk_tab = blk_tab.as_typed_ptr::<i32>();
     let (att_k, att_v, att_ks, att_vs, att_codec) = if nvfp4_direct {
         (
             kv.k_cache.as_ptr(),
@@ -349,6 +360,10 @@ pub(super) fn attention_rows(
             .kv_stage
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("NVFP4 KV staging pool missing"))?;
+        let stage_table = sh
+            .kv_stage_table
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("NVFP4 KV staging table missing"))?;
         ops_attention::kv_nvfp4_dequant(
             &ops_attention::KvNvfp4Dequant {
                 k_cache: DevicePtr::from_buf(&kv.k_cache),
@@ -365,9 +380,13 @@ pub(super) fn attention_rows(
                 num_kv_heads: sh.local_kv_heads,
                 head_dim: sh.head_dim,
                 grid_blocks: (max_kv_len + arena.block_size - 1) / arena.block_size,
+                out_table: Some(DeviceMutPtr::from_buf(stage_table)),
+                stage_stride: grid_blocks_stage as i32,
+                stage_cap_blocks: sh.kv_stage_blocks as i32,
             },
             stream,
         )?;
+        att_blk_tab = stage_table.as_ptr() as *const i32;
         (
             stage_k.as_ptr(),
             stage_v.as_ptr(),
@@ -390,7 +409,7 @@ pub(super) fn attention_rows(
         v_cache: att_v,
         k_scales: att_ks,
         v_scales: att_vs,
-        block_table: blk_tab.as_typed_ptr::<i32>(),
+        block_table: att_blk_tab,
         seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
         query_start_loc: ptrs.query_start_loc.as_typed_ptr::<i32>(),
         output: DeviceMutPtr::from_buf_offset(&sc.d_attn_out, qb).as_mut_ptr(),
@@ -747,8 +766,25 @@ pub(super) fn rms_norm_inplace_or_copy(
     )
 }
 
-/// `ONECAT_GLIMMER_NVFP4_STAGED_DECODE=1` forces the staged (expand-then-FP16) decode path.
-fn nvfp4_direct_disabled() -> bool {
-    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::var("ONECAT_GLIMMER_NVFP4_STAGED_DECODE").is_ok_and(|v| v == "1"))
+/// `ONECAT_GLIMMER_NVFP4_DIRECT_PREFILL=1` reads NVFP4 KV directly in prefill and drops the FP16 staging pool.
+/// Capacity (tokens) of the compact FP16 staging area used for NVFP4 prefill attention. 0 when
+/// direct prefill is selected (no staging at all).
+pub(super) fn nvfp4_stage_tokens() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if nvfp4_direct_prefill() {
+            return 0;
+        }
+        std::env::var("ONECAT_GLIMMER_NVFP4_STAGE_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(393_216)
+            / 16
+            * 16
+    })
+}
+
+pub(super) fn nvfp4_direct_prefill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ONECAT_GLIMMER_NVFP4_DIRECT_PREFILL").is_ok_and(|v| v == "1"))
 }

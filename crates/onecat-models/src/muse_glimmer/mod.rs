@@ -335,16 +335,23 @@ impl MuseGlimmerRank {
             stream,
         )?;
 
-        // FP16 expansion target for NVFP4 global layers (indexed by physical block id).
-        let kv_stage = if plan.kv_codec == KvCodecKind::Nvfp4Planar {
-            let bytes = kv_arena.total_blocks * block_size * local_kv_heads as usize * head_dim as usize * 2;
-            Some((sess.alloc_zeroed(bytes, stream)?, sess.alloc_zeroed(bytes, stream)?))
-        } else {
-            None
-        };
         let max_kv_tokens = kv_arena.usable_blocks * block_size;
         let graph_max_kv_len = max_kv_tokens.min(max_pos).max(block_size) as i32;
         let max_blocks_per_seq_cap = (graph_max_kv_len as usize).div_ceil(block_size).max(1);
+
+        // Compact FP16 expansion area for NVFP4 global layers (fixed size, sequence-major, addressed
+        // through its own block table); absent when direct prefill is selected.
+        let kv_stage_blocks = layers::nvfp4_stage_tokens() / block_size;
+        let (kv_stage, kv_stage_table) = if plan.kv_codec == KvCodecKind::Nvfp4Planar && kv_stage_blocks > 0 {
+            let bytes = kv_stage_blocks * block_size * local_kv_heads as usize * head_dim as usize * 2;
+            let table_bytes = max_batch * max_blocks_per_seq_cap * std::mem::size_of::<i32>();
+            (
+                Some((sess.alloc_zeroed(bytes, stream)?, sess.alloc_zeroed(bytes, stream)?)),
+                Some(sess.alloc_zeroed(table_bytes, stream)?),
+            )
+        } else {
+            (None, None)
+        };
 
         let step_io = StepDeviceStaging::alloc(
             sess,
@@ -480,6 +487,8 @@ impl MuseGlimmerRank {
             d_ones_d,
             kv_arena,
             kv_stage,
+            kv_stage_table,
+            kv_stage_blocks,
             ov_meta: if plan.tp_size > 1 && std::env::var_os("ONECAT_GLIMMER_NO_OVERLAP").is_none() {
                 Some(layers_overlap::OverlapMeta::alloc(sess)?)
             } else {

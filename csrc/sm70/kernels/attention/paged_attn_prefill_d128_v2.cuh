@@ -22,17 +22,19 @@
 
 #pragma once
 
+#include "nvfp4_kv_expand.cuh"
 #include "paged_attn_common.cuh"
 
 namespace {
 
 // kWarps: warps per CTA (BM = 16 * kWarps query rows). kNB: 32-wide KV column
 // blocks per iteration (BN = 32 * kNB).
-template <int kWarps, int kNB>
+template <int kWarps, int kNB, bool kNvfp4>
 __global__ __launch_bounds__(kWarps * 32, (kWarps == 4) ? 2 : 1) void
 flash_v100_paged_prefill_d128_v2_kernel(
-    const __half* __restrict__ q, const __half* __restrict__ k_cache,
-    const __half* __restrict__ v_cache, const int32_t* __restrict__ block_table,
+    const __half* __restrict__ q, const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache, const uint8_t* __restrict__ k_scales,
+    const uint8_t* __restrict__ v_scales, const int32_t* __restrict__ block_table,
     const int32_t* __restrict__ seq_lens,
     const int32_t* __restrict__ query_start_loc, __half* __restrict__ output,
     int32_t max_blocks_per_seq, int32_t num_q_heads, int32_t num_kv_heads,
@@ -208,8 +210,17 @@ flash_v100_paged_prefill_d128_v2_kernel(
   const int64_t blk_stride = static_cast<int64_t>(16) * num_kv_heads * kHD;
   const int64_t thr_off = static_cast<int64_t>(lrow0) * num_kv_heads * kHD +
                           static_cast<int64_t>(kv_head) * kHD + lc8 * 8;
-  const __half* k_ld_base = k_cache + thr_off;
-  const __half* v_ld_base = v_cache + thr_off;
+  const __half* k_ld_base = static_cast<const __half*>(k_cache) + thr_off;
+  const __half* v_ld_base = static_cast<const __half*>(v_cache) + thr_off;
+
+  // NVFP4 planar: a head row is 64 data bytes + 8 E4M3 scale bytes (one per 16 elements);
+  // each thread expands its 8-element chunk straight into the FP16 register tile.
+  auto ld_nvfp4 = [&](const void* data, const uint8_t* scales, int64_t sh) -> uint4 {
+    const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(
+        static_cast<const uint8_t*>(data) + sh * 64 + lc8 * 4));
+    const float sc = nvfp4_e4m3_scale_f32(__ldg(scales + sh * 8 + (lc8 >> 1)));
+    return nvfp4_expand8(w, sc);
+  };
 
   auto prefetch = [&](int32_t kv_tile) {
     const bool full = (kv_tile + kBN <= tile_kv_hi);
@@ -226,10 +237,18 @@ flash_v100_paged_prefill_d128_v2_kernel(
 #pragma unroll
         for (int32_t j = 0; j < kLdRows; ++j) {
           const int32_t rj = kLdRowStep * j;  // compile-time row offset in tile
-          const int64_t off = static_cast<int64_t>(pb[rj >> 4]) * blk_stride +
-                              static_cast<int64_t>(rj & 15) * num_kv_heads * kHD;
-          k_reg[j] = __ldg(reinterpret_cast<const uint4*>(k_ld_base + off));
-          v_reg[j] = __ldg(reinterpret_cast<const uint4*>(v_ld_base + off));
+          if constexpr (kNvfp4) {
+            const int64_t sh =
+                (static_cast<int64_t>(pb[rj >> 4]) * 16 + lrow0 + (rj & 15)) *
+                    num_kv_heads + kv_head;
+            k_reg[j] = ld_nvfp4(k_cache, k_scales, sh);
+            v_reg[j] = ld_nvfp4(v_cache, v_scales, sh);
+          } else {
+            const int64_t off = static_cast<int64_t>(pb[rj >> 4]) * blk_stride +
+                                static_cast<int64_t>(rj & 15) * num_kv_heads * kHD;
+            k_reg[j] = __ldg(reinterpret_cast<const uint4*>(k_ld_base + off));
+            v_reg[j] = __ldg(reinterpret_cast<const uint4*>(v_ld_base + off));
+          }
         }
         return;
       }
@@ -249,10 +268,15 @@ flash_v100_paged_prefill_d128_v2_kernel(
           const int64_t sh =
               (static_cast<int64_t>(phys) * block_size + off) * num_kv_heads +
               kv_head;
-          kr = __ldg(reinterpret_cast<const uint4*>(k_cache + sh * kHD +
-                                                     lc8 * 8));
-          vr = __ldg(reinterpret_cast<const uint4*>(v_cache + sh * kHD +
-                                                     lc8 * 8));
+          if constexpr (kNvfp4) {
+            kr = ld_nvfp4(k_cache, k_scales, sh);
+            vr = ld_nvfp4(v_cache, v_scales, sh);
+          } else {
+            kr = __ldg(reinterpret_cast<const uint4*>(
+                static_cast<const __half*>(k_cache) + sh * kHD + lc8 * 8));
+            vr = __ldg(reinterpret_cast<const uint4*>(
+                static_cast<const __half*>(v_cache) + sh * kHD + lc8 * 8));
+          }
         }
       }
       k_reg[j] = kr;
@@ -491,7 +515,7 @@ constexpr size_t prefill_d128_v2_smem_bytes() {
          sizeof(__half);
 }
 
-template <int kWarps, int kNB>
+template <int kWarps, int kNB, bool kNvfp4 = false>
 OnecatStatus launch_paged_prefill_d128_v2(const OnecatPagedAttnDesc* desc,
                                           cudaStream_t cu_stream) {
   static std::atomic<uint32_t> attr_mask{0u};
@@ -500,10 +524,10 @@ OnecatStatus launch_paged_prefill_d128_v2(const OnecatPagedAttnDesc* desc,
   constexpr size_t kSmem = prefill_d128_v2_smem_bytes<kWarps, kNB>();
   const uint32_t dev_bit = 1u << (cur_dev & 31);
   if ((attr_mask.load(std::memory_order_relaxed) & dev_bit) == 0u) {
-    cudaFuncSetAttribute(flash_v100_paged_prefill_d128_v2_kernel<kWarps, kNB>,
+    cudaFuncSetAttribute(flash_v100_paged_prefill_d128_v2_kernel<kWarps, kNB, kNvfp4>,
                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                          static_cast<int>(kSmem));
-    cudaFuncSetAttribute(flash_v100_paged_prefill_d128_v2_kernel<kWarps, kNB>,
+    cudaFuncSetAttribute(flash_v100_paged_prefill_d128_v2_kernel<kWarps, kNB, kNvfp4>,
                          cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     attr_mask.fetch_or(dev_bit, std::memory_order_relaxed);
   }
@@ -511,11 +535,12 @@ OnecatStatus launch_paged_prefill_d128_v2(const OnecatPagedAttnDesc* desc,
   const dim3 grid(static_cast<unsigned int>(desc->num_q_heads),
                   static_cast<unsigned int>(num_q_tiles),
                   static_cast<unsigned int>(desc->num_seqs));
-  flash_v100_paged_prefill_d128_v2_kernel<kWarps, kNB>
+  flash_v100_paged_prefill_d128_v2_kernel<kWarps, kNB, kNvfp4>
       <<<grid, kWarps * 32, kSmem, cu_stream>>>(
           static_cast<const __half*>(desc->q),
-          static_cast<const __half*>(desc->k_cache),
-          static_cast<const __half*>(desc->v_cache), desc->block_table,
+          desc->k_cache, desc->v_cache,
+          reinterpret_cast<const uint8_t*>(desc->k_scales),
+          reinterpret_cast<const uint8_t*>(desc->v_scales), desc->block_table,
           desc->seq_lens, desc->query_start_loc,
           static_cast<__half*>(desc->output), desc->max_blocks_per_seq,
           desc->num_q_heads, desc->num_kv_heads, desc->block_size,

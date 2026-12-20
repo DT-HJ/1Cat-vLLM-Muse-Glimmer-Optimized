@@ -72,10 +72,18 @@ pub struct KvNvfp4Dequant {
     pub head_dim: i32,
     /// Number of logical blocks to expand per sequence (`ceil(max_kv_len / block_size)`).
     pub grid_blocks: i32,
+    /// Compact staging: receives the staging block table (`[num_seqs, max_blocks_per_seq]`).
+    /// `None` keeps the FP16 output indexed by the source block ids.
+    pub out_table: Option<DeviceMutPtr>,
+    /// Compact staging: staging blocks reserved per sequence (`>= grid_blocks`).
+    pub stage_stride: i32,
+    /// Compact staging: capacity of `out_k`/`out_v` in blocks.
+    pub stage_cap_blocks: i32,
 }
 
 /// Expands the NVFP4 KV blocks referenced by `block_table`/`seq_lens` into FP16 staging buffers
-/// that are indexed like an FP16 paged cache with identical block ids.
+/// that are indexed like an FP16 paged cache with identical block ids, or (with `out_table`) into
+/// a compact staging area addressed through the table the kernel writes.
 #[inline]
 pub fn kv_nvfp4_dequant(a: &KvNvfp4Dequant, stream: OnecatStream) -> Result<()> {
     check(unsafe {
@@ -94,6 +102,9 @@ pub fn kv_nvfp4_dequant(a: &KvNvfp4Dequant, stream: OnecatStream) -> Result<()> 
             a.num_kv_heads,
             a.head_dim,
             a.grid_blocks,
+            a.out_table.as_ref().map_or(std::ptr::null_mut(), |p| p.as_mut_ptr() as *mut i32),
+            a.stage_stride,
+            a.stage_cap_blocks,
             stream,
         )
     })?;

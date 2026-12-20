@@ -38,13 +38,15 @@ pub(super) fn budget_shared_kv_blocks(
     let main_data =
         (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
     let main_scale = block_size * local_kv_heads * plan.kv_codec.scale_bytes_per_token_head(head_dim);
-    // NVFP4 global layers are expanded into one shared FP16 K+V staging pool per step.
-    let stage_per_blk = if plan.kv_codec == KvCodecKind::Nvfp4Planar {
-        2 * block_size * local_kv_heads * head_dim * 2
+    // Prefill expands NVFP4 global layers into a compact FP16 K+V staging area of fixed size
+    // (not scaled with the pool) unless direct prefill is on.
+    let stage_fixed = if plan.kv_codec == KvCodecKind::Nvfp4Planar {
+        2 * super::layers::nvfp4_stage_tokens() * local_kv_heads * head_dim * 2
     } else {
         0
     };
-    let main_per_blk = (num_layers * 2 * (main_data + main_scale) + stage_per_blk).max(1);
+    let fixed_bytes = fixed_bytes + stage_fixed;
+    let main_per_blk = (num_layers * 2 * (main_data + main_scale)).max(1);
     // The drafter KV lives in the SWA ring pool (a fixed cost passed in `fixed_bytes`), so only
     // its scratch scales with nothing here.
     let (df_per_blk, df_scratch) = match df_meta {

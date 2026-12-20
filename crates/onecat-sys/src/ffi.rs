@@ -7104,6 +7104,9 @@ unsafe extern "C" {
         num_kv_heads: i32,
         head_dim: i32,
         grid_blocks: i32,
+        out_table: *mut i32,
+        stage_stride: i32,
+        stage_cap_blocks: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_qk_norm_mrope_kv_write(
