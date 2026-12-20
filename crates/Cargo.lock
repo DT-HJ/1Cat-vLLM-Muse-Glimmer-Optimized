@@ -1285,7 +1285,7 @@ name = "onecat-engine"
 version = "2.0.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "fancy-regex",
  "onecat-kv",
  "onecat-models",
@@ -1349,7 +1349,7 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures",
  "llguidance",
  "minijinja",
@@ -1379,7 +1379,7 @@ name = "onecat-vision"
 version = "2.0.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "image",
  "onecat-ops",
  "onecat-plan",
