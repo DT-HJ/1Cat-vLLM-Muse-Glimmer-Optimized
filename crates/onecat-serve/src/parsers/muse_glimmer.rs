@@ -187,7 +187,14 @@ impl MuseGlimmerAtemStreamParser {
             if !eof && self.buf.len() < 256 && !self.buf.contains('\n') {
                 return false;
             }
-        } else if !eof && ("to=".starts_with(trimmed) || trimmed.starts_with("<|")) {
+        } else if !eof
+            && ("to=".starts_with(trimmed)
+                || [START_ASST, EOM, EOT]
+                    .iter()
+                    .any(|tag| tag.len() > trimmed.len() && tag.starts_with(trimmed)))
+        {
+            // Hold only while the buffer can still become a known envelope marker; a complete
+            // `<|start|>assistant ...` header is stripped by `strip_next_envelope_at_front`.
             return false;
         }
         self.at_stream_start = false;
@@ -390,6 +397,22 @@ mod tests {
             streamed.tool_calls[0].arguments,
             sync.tool_calls[0].arguments
         );
+    }
+
+    #[test]
+    fn streams_user_channel_text_incrementally_after_start_header() {
+        let mut p = MuseGlimmerAtemStreamParser::new(false, None);
+        let mut got = Vec::new();
+        for piece in ["<|start|>assistant", " to=user", "<|message|>", "Hello", " world", "!"] {
+            for ev in p.push(piece) {
+                if let ToolDelta::Text(t) = ev {
+                    got.push(t);
+                }
+            }
+        }
+        // Text must be emitted before `finish`, not held until end of stream.
+        assert_eq!(got.concat(), "Hello world!");
+        assert!(got.len() >= 3);
     }
 
     #[test]

@@ -530,6 +530,25 @@ impl OnecatEngine {
     }
 
     /// Returns a lightweight digest of this worker's KV / RadixCache / L2 HiCache block state.
+    /// Number of leading prompt tokens a request with these (text-only) tokens would reuse from the
+    /// prefix cache right now. `None` when the scheduler does not answer within `timeout`.
+    pub async fn probe_prefix_tokens(&self, prompt_tokens: Vec<i32>, timeout: Duration) -> Option<usize> {
+        let len = prompt_tokens.len();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        self.shared
+            .push_control_cmd(types::ControlCmd::Pd(Box::new(
+                crate::pd_wire::PdControlCmd::PeekPrefix {
+                    prompt_tokens,
+                    vision_images: Vec::new(),
+                    lora_hash: 0,
+                    reply_tx,
+                },
+            )))
+            .ok()?;
+        let blocks = tokio::time::timeout(timeout, reply_rx).await.ok()?.ok()?;
+        Some((blocks * self.plan.block_size).min(len))
+    }
+
     pub fn radix_digest_info(&self) -> RadixDigestInfo {
         let st = self.stats();
         let l1_blocks = st.kv_blocks_total.saturating_sub(st.kv_blocks_free);

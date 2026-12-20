@@ -6,6 +6,60 @@
 
 namespace {
 
+// NVFP4 planar KV (e2m1 codes + one E4M3 scale per 16 elements, unit global scale) expanded in
+// registers while filling the FP16 smem tile, so decode/verify skips the FP16 staging pool.
+__device__ __forceinline__ float nvfp4_e2m1_f32(uint32_t code) {
+  constexpr float kLut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  const float v = kLut[code & 7u];
+  return (code & 8u) ? -v : v;
+}
+
+__device__ __forceinline__ float nvfp4_e4m3_scale_f32(uint8_t b) {
+  const uint32_t e = (b >> 3) & 0xFu;
+  const uint32_t m = b & 0x7u;
+  return (e == 0u) ? static_cast<float>(m) * (1.0f / 512.0f)
+                   : (1.0f + static_cast<float>(m) * 0.125f) *
+                         exp2f(static_cast<float>(static_cast<int>(e) - 7));
+}
+
+__device__ __forceinline__ uint4 nvfp4_expand8(uint32_t w, float scale) {
+  uint32_t o[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t byte = (w >> (8 * i)) & 0xFFu;
+    const __half2 h2 = __floats2half2_rn(nvfp4_e2m1_f32(byte & 0xFu) * scale,
+                                         nvfp4_e2m1_f32(byte >> 4) * scale);
+    o[i] = *reinterpret_cast<const uint32_t*>(&h2);
+  }
+  return make_uint4(o[0], o[1], o[2], o[3]);
+}
+
+// head_dim == 128, 128 threads: same smem layout as the FP16 burst loader in
+// load_kv_chunk_to_smem. `s_slot_head` indexes (slot * kv_heads + head); a head row is 8 scale
+// blocks / 64 data bytes.
+__device__ __forceinline__ void load_kv_chunk_nvfp4_d128(
+    __half* __restrict__ s_kv, const uint8_t* __restrict__ data,
+    const uint8_t* __restrict__ scales, const int64_t* __restrict__ s_slot_head,
+    const uint8_t* __restrict__ s_valid, int32_t tid) {
+  const int32_t c8 = tid & 15;
+  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int32_t r = (tid >> 4) + 8 * i;
+    uint4 raw = z4;
+    if (s_valid[r] != 0u) {
+      const int64_t sh = s_slot_head[r];
+      const uint32_t w =
+          __ldg(reinterpret_cast<const uint32_t*>(data + sh * 64 + c8 * 4));
+      const float sc = nvfp4_e4m3_scale_f32(__ldg(scales + sh * 8 + (c8 >> 1)));
+      raw = nvfp4_expand8(w, sc);
+    }
+    __half* d = s_kv + r * 128;
+    *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 0) * 4) = make_uint2(raw.x, raw.y);
+    *reinterpret_cast<uint2*>(d + swizzle_c4(r, c8 * 2 + 1) * 4) = make_uint2(raw.z, raw.w);
+  }
+}
+
 // ============================================================================
 // Fast Grouped GQA + Multi-Query Split-K Decode/Verify Path (max_q_len <= 8)
 // Packs all (q_len * gqa_ratio) queries sharing one (seq, kv_head) into BM=32
@@ -29,6 +83,8 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
     bool is_causal, int32_t num_splits) {
   constexpr int32_t kBM = 32;
   constexpr int32_t kBN = 32;
+  constexpr bool kNvfp4 = (kCodec == ONECAT_KV_NVFP4_PLANAR);
+  constexpr bool kFp16Like = (kCodec == ONECAT_KV_FP16) || kNvfp4;
   constexpr int32_t kDChunk = (kHeadDim == 256) ? 128 : kHeadDim;
   constexpr int32_t kPStride = 40;
 
@@ -264,15 +320,20 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
     MmaTile8x32 s_acc;
     s_acc.zero();
 
-    load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, 128, true>(
-        &s_kv[0][0], k_cache, s_slot_head, s_valid, 0, tid);
+    if constexpr (kNvfp4) {
+      load_kv_chunk_nvfp4_d128(&s_kv[0][0], static_cast<const uint8_t*>(k_cache),
+                               reinterpret_cast<const uint8_t*>(k_scales), s_slot_head, s_valid, tid);
+    } else {
+      load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, 128, true>(
+          &s_kv[0][0], k_cache, s_slot_head, s_valid, 0, tid);
+    }
     if constexpr (kHeadDim == 256) {
       // Zero-reg L2 prefetch of K chunk 1 (128..255) while QK0 executes.
       const int32_t pr = tid >> 2;  // 0..31 (one row per 4 threads)
       if (s_valid[pr] != 0u) {
         const int64_t k1_off =
             s_slot_head[pr] * kHeadDim + 128 + static_cast<int64_t>(tid & 3) * 32;
-        if constexpr (kCodec == ONECAT_KV_FP16) {
+        if constexpr (kFp16Like) {
           attn_prefetch_l2(static_cast<const __half*>(k_cache) + k1_off);
         } else {
           attn_prefetch_l2(static_cast<const uint8_t*>(k_cache) + k1_off);
@@ -295,7 +356,7 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
         if (s_valid[pr] != 0u) {
           const int64_t v0_off =
               s_slot_head[pr] * kHeadDim + static_cast<int64_t>(tid & 3) * 32;
-          if constexpr (kCodec == ONECAT_KV_FP16) {
+          if constexpr (kFp16Like) {
             attn_prefetch_l2(static_cast<const __half*>(v_cache) + v0_off);
           } else {
             attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) + v0_off);
@@ -319,10 +380,10 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
       const bool vld1 = (s_valid[c0 + 1] != 0u);
       const bool vld4 = (s_valid[c0 + 4] != 0u);
       const bool vld5 = (s_valid[c0 + 5] != 0u);
-      const float ks0 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 0];
-      const float ks1 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 1];
-      const float ks4 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 4];
-      const float ks5 = (kCodec == ONECAT_KV_FP16) ? scale_log2 : s_ks[c0 + 5];
+      const float ks0 = kFp16Like ? scale_log2 : s_ks[c0 + 0];
+      const float ks1 = kFp16Like ? scale_log2 : s_ks[c0 + 1];
+      const float ks4 = kFp16Like ? scale_log2 : s_ks[c0 + 4];
+      const float ks5 = kFp16Like ? scale_log2 : s_ks[c0 + 5];
 
       const bool ok_e0 =
           q_active_e && vld0 && (kv0 >= my_kv_lo_e) && (kv0 < my_kv_hi_e);
@@ -386,7 +447,7 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
 
       o_acc.scale_rows(alpha_e, alpha_o);
 
-      if constexpr (kCodec == ONECAT_KV_FP16) {
+      if constexpr (kFp16Like) {
         *reinterpret_cast<half2*>(&s_p[r_e][c0 + 0]) =
             __floats2half2_rn(pe0, pe1);
         *reinterpret_cast<half2*>(&s_p[r_e][c0 + 4]) =
@@ -413,15 +474,20 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
     __syncthreads();
 
     // 4. PV via Volta HMMA884 (loads V ONCE for all up to 32 grouped queries).
-    load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, 128, true>(
-        &s_kv[0][0], v_cache, s_slot_head, s_valid, 0, tid);
+    if constexpr (kNvfp4) {
+      load_kv_chunk_nvfp4_d128(&s_kv[0][0], static_cast<const uint8_t*>(v_cache),
+                               reinterpret_cast<const uint8_t*>(v_scales), s_slot_head, s_valid, tid);
+    } else {
+      load_kv_chunk_to_smem<kHeadDim, kDChunk, kCodec, 128, true>(
+          &s_kv[0][0], v_cache, s_slot_head, s_valid, 0, tid);
+    }
     if constexpr (kHeadDim == 256) {
       // Zero-reg L2 prefetch of V chunk 1 (128..255) while PV0 executes.
       const int32_t pr = tid >> 2;
       if (s_valid[pr] != 0u) {
         const int64_t v1_off =
             s_slot_head[pr] * kHeadDim + 128 + static_cast<int64_t>(tid & 3) * 32;
-        if constexpr (kCodec == ONECAT_KV_FP16) {
+        if constexpr (kFp16Like) {
           attn_prefetch_l2(static_cast<const __half*>(v_cache) + v1_off);
         } else {
           attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) + v1_off);
@@ -617,8 +683,11 @@ OnecatStatus launch_paged_gqa_decode_codec(const OnecatPagedAttnDesc* desc,
                                            cudaStream_t cu_stream) {
   switch (desc->head_dim) {
     case 64:
-      return launch_paged_gqa_decode_impl<64, kCodec>(desc, gate, gate_applied,
-                                                      cu_stream);
+      if constexpr (kCodec != ONECAT_KV_NVFP4_PLANAR) {
+        return launch_paged_gqa_decode_impl<64, kCodec>(desc, gate, gate_applied,
+                                                        cu_stream);
+      }
+      return ONECAT_ERR_UNSUPPORTED;
     case 128:
       return launch_paged_gqa_decode_impl<128, kCodec>(desc, gate, gate_applied,
                                                        cu_stream);
@@ -645,6 +714,9 @@ OnecatStatus launch_paged_gqa_decode(const OnecatPagedAttnDesc* desc,
           desc, gate, gate_applied, cu_stream);
     case ONECAT_KV_FP8_E4M3:
       return launch_paged_gqa_decode_codec<ONECAT_KV_FP8_E4M3>(
+          desc, gate, gate_applied, cu_stream);
+    case ONECAT_KV_NVFP4_PLANAR:
+      return launch_paged_gqa_decode_codec<ONECAT_KV_NVFP4_PLANAR>(
           desc, gate, gate_applied, cu_stream);
     default:
       onecat::detail::set_last_error(

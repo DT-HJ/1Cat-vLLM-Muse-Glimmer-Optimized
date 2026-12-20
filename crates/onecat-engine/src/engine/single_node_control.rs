@@ -12,6 +12,7 @@ use onecat_models::blocks::{PoolingStrategy, pool_and_normalize};
 use onecat_plan::SpecAccelPolicy;
 use tracing::{error, warn};
 
+use crate::pd_wire::PdControlCmd;
 use crate::request::{GenerateRequest, TokenLogprobInfo};
 use crate::scheduler::{ContinuousScheduler, ScheduledStep};
 
@@ -218,7 +219,11 @@ pub(super) fn sleep_report(freed: u64, rem: u64) -> SleepReport {
 }
 
 /// Absorbs all queued control commands while the engine is awake.
-pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingControls) {
+pub(super) fn absorb_awake_controls(
+    shared: &SharedState,
+    pending: &mut PendingControls,
+    scheduler: &ContinuousScheduler,
+) {
     while let Some(cmd) = take_control_cmd(shared) {
         match cmd {
             ControlCmd::Sleep {
@@ -252,7 +257,24 @@ pub(super) fn absorb_awake_controls(shared: &SharedState, pending: &mut PendingC
                     reply_tx,
                 });
             }
-            ControlCmd::Pd(pd) => pd.fail("PD disaggregation requires PP > 1 mode"),
+            // Read-only prefix residency probe (external prefix-affinity routing); the rest of
+            // the PD command set still requires PP > 1.
+            ControlCmd::Pd(pd) => match *pd {
+                PdControlCmd::PeekPrefix {
+                    prompt_tokens,
+                    vision_images,
+                    lora_hash,
+                    reply_tx,
+                } => {
+                    let blocks = scheduler.probe_reusable_prefix_blocks(
+                        &prompt_tokens,
+                        &vision_images,
+                        lora_hash,
+                    );
+                    let _ = reply_tx.send(blocks);
+                }
+                other => other.fail("PD disaggregation requires PP > 1 mode"),
+            },
         }
     }
 }
@@ -670,7 +692,7 @@ pub(super) fn process_awake_controls(
     mtp_steps: usize,
     is_sleeping: &mut bool,
 ) -> bool {
-    absorb_awake_controls(shared, pending_controls);
+    absorb_awake_controls(shared, pending_controls, scheduler);
 
     while let Some(front) = pending_controls.embeds.front() {
         let max_len = front.token_seqs.iter().map(Vec::len).max().unwrap_or(0);

@@ -362,7 +362,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         if metrics.dirty && metrics.last_publish.elapsed() >= STATS_PUBLISH_INTERVAL {
             metrics.publish(&shared, &scheduler, mtp_steps);
         }
-        absorb_awake_controls(&shared, &mut pending_controls);
+        absorb_awake_controls(&shared, &mut pending_controls, &scheduler);
         if pending_controls.sleep.is_some() {
             reject_incoming_fast(&shared);
         } else if !cur.lookahead_armed {
@@ -672,7 +672,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         if shared.shutdown.load(Ordering::Acquire) {
             break;
         }
-        absorb_awake_controls(&shared, &mut pending_controls);
+        absorb_awake_controls(&shared, &mut pending_controls, &scheduler);
         if pending_controls.sleep.is_some() {
             reject_incoming_fast(&shared);
             if !scheduler.has_work() && !scheduler.has_active_lane_jobs() {

@@ -128,6 +128,21 @@ impl ContinuousScheduler {
         self.match_req_prefix_blocks(prompt_tokens, vision_images, lora_hash)
     }
 
+    /// Read-only count of leading prompt blocks a new request would actually reuse right now
+    /// (resident L1 blocks, limited to hybrid checkpoints when a hybrid cache is active).
+    pub fn probe_reusable_prefix_blocks(
+        &self,
+        prompt_tokens: &[i32],
+        vision_images: &[VisionImageInput],
+        lora_hash: u64,
+    ) -> usize {
+        if !self.allow_prefix_reuse || prompt_tokens.len() <= self.kv_pool.block_size() {
+            return 0;
+        }
+        let resident = self.peek_resident_hashes(prompt_tokens, vision_images, lora_hash);
+        self.peek_matched_prefix_blocks(&resident)
+    }
+
     /// Enqueues a Prefill-only request whose `state_slot` and KV block table are held upon
     /// completion instead of being freed immediately.
     pub fn pd_enqueue_prefill(

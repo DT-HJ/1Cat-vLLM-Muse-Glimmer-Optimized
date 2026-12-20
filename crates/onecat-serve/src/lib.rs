@@ -305,6 +305,18 @@ pub fn build_router_from_state(state: ServeState) -> Router {
             post(lora_api::unload_lora_adapter_handler),
         )
         .route("/tokenize", post(tokenize_handler))
+        .route(
+            "/prefix_cache_identity",
+            get(openai::openai_prompt::prefix_cache_identity_handler),
+        )
+        .route(
+            "/prefix_cache_probe",
+            post(openai::openai_prompt::prefix_cache_probe_handler),
+        )
+        .route(
+            "/prefix_cache_render",
+            post(openai::openai_prompt::prefix_cache_render_handler),
+        )
         .route("/metrics", get(metrics_handler))
         .with_state(state.clone())
         .merge(pd_api::pd_routes(state))

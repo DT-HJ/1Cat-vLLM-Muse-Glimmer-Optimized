@@ -334,7 +334,17 @@ pub(super) fn attention_rows(
     // 2c. Gated PagedAttention (`sigmoid(gate) * attn_out`) with per-layer sliding window.
     // NVFP4 global layers are expanded into the FP16 staging pool first (same block ids).
     let nvfp4 = arena.kv_codec_kind == KvCodecKind::Nvfp4Planar;
-    let (att_k, att_v, att_ks, att_vs, att_codec) = if nvfp4 {
+    // Decode/verify steps read the NVFP4 cache directly; prefill still expands into the staging pool.
+    let nvfp4_direct = nvfp4 && max_q_len <= 8 && !nvfp4_direct_disabled();
+    let (att_k, att_v, att_ks, att_vs, att_codec) = if nvfp4_direct {
+        (
+            kv.k_cache.as_ptr(),
+            kv.v_cache.as_ptr(),
+            kv.k_scales_ptr(),
+            kv.v_scales_ptr(),
+            OnecatKvCodec::ONECAT_KV_NVFP4_PLANAR,
+        )
+    } else if nvfp4 {
         let (stage_k, stage_v) = sh
             .kv_stage
             .as_ref()
@@ -735,4 +745,10 @@ pub(super) fn rms_norm_inplace_or_copy(
         },
         stream,
     )
+}
+
+/// `ONECAT_GLIMMER_NVFP4_STAGED_DECODE=1` forces the staged (expand-then-FP16) decode path.
+fn nvfp4_direct_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("ONECAT_GLIMMER_NVFP4_STAGED_DECODE").is_ok_and(|v| v == "1"))
 }

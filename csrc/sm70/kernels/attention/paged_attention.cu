@@ -1302,6 +1302,31 @@ OnecatStatus paged_attention_entry(OnecatSession sess,
     case ONECAT_KV_TQ4_NC:
       return dispatch_paged_attn_codec<ONECAT_KV_TQ4_NC>(sess, desc, gate_h,
                                                          cu_stream);
+    case ONECAT_KV_NVFP4_PLANAR: {
+      // Decode/verify only (head_dim 128, grouped queries): K/V are read as NVFP4 directly.
+      if (desc->head_dim != 128 || desc->max_q_len > 8 ||
+          desc->max_q_len * (desc->num_q_heads / desc->num_kv_heads) < 4) {
+        onecat::detail::set_last_error(
+            "onecat_paged_attention: NVFP4 KV needs head_dim 128 decode/verify");
+        return ONECAT_ERR_UNSUPPORTED;
+      }
+      bool gate_applied = (gate_h == nullptr);
+      OnecatStatus st = onecat::paged_attn_detail::launch_paged_gqa_decode(
+          desc, gate_h, gate_applied, cu_stream);
+      if (st == ONECAT_OK && gate_h != nullptr && !gate_applied) {
+        const int64_t numel = static_cast<int64_t>(desc->num_tokens) *
+                              desc->num_q_heads * desc->head_dim;
+        const int64_t vec_n = numel >> 3;
+        const int blocks = static_cast<int>(std::min<int64_t>(
+            std::max<int64_t>(1, (vec_n + 255) / 256), 65535));
+        paged_attn_sigmoid_mul_fallback_kernel<<<blocks, 256, 0, cu_stream>>>(
+            static_cast<__half*>(desc->output), gate_h, numel);
+        st = onecat::detail::check_cuda(
+            cudaGetLastError(),
+            "onecat_paged_attention_gated_fp16(gate_fallback)");
+      }
+      return st;
+    }
     default:
       onecat::detail::set_last_error(
           "onecat_paged_attention: unsupported kv_codec");

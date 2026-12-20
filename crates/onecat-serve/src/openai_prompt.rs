@@ -12,6 +12,7 @@ use onecat_engine::{FinishReason, VisionImageInput};
 use serde_json::{Map, Value};
 
 use crate::ServeState;
+use crate::openai_types::ChatCompletionRequest;
 use crate::chat_template::{
     ChatTemplateRenderer, RenderOptions, RenderedPrompt, TemplateMessage,
     validate_tool_result_references,
@@ -335,6 +336,179 @@ pub async fn tokenize_handler(
     };
     guard.finish_ok();
     Json(resp).into_response()
+}
+
+/// Identity of this engine process for an external prefix-affinity router
+/// (`GET /prefix_cache_identity`). `instance_id` changes on every restart; `compatibility_digest`
+/// is identical across replicas that share the model, KV layout and block size.
+pub async fn prefix_cache_identity_handler(State(state): State<ServeState>) -> Response {
+    use std::hash::{Hash, Hasher};
+    let instance_id = prefix_instance_id().to_string();
+    let plan = state.engine.plan();
+    let fields = format!(
+        "{}|{}|{}|{:?}|{}",
+        state.served_name,
+        state.engine.model_config().vocab_size,
+        plan.block_size,
+        plan.kv_codec,
+        state.engine.plan().max_context
+    );
+    let digest = |salt: u8| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        salt.hash(&mut h);
+        fields.hash(&mut h);
+        h.finish()
+    };
+    let compatibility_digest = format!("{:016x}{:016x}", digest(1), digest(2));
+    let deployment_id = std::env::var("ONECAT_PREFIX_DEPLOYMENT_ID").unwrap_or_default();
+    if deployment_id.is_empty() {
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "prefix cache identity is not configured (ONECAT_PREFIX_DEPLOYMENT_ID)",
+        );
+    }
+    Json(serde_json::json!({
+        "version": 1,
+        "prefix_caching": true,
+        "deployment_id": deployment_id,
+        "instance_id": instance_id,
+        "compatibility_digest": compatibility_digest,
+        "hash_block_size": plan.block_size,
+        "mamba_cache_mode": "none",
+        "max_model_len": plan.max_context,
+        "live_probe": true,
+        "metadata_render": true,
+        "multimodal_probe": true,
+        "language_model_only": false,
+    }))
+    .into_response()
+}
+
+/// Renders a chat request exactly as `/v1/chat/completions` would and returns the prompt token ids
+/// plus multimodal placeholder identities (`POST /prefix_cache_render`); never starts generation.
+pub async fn prefix_cache_render_handler(
+    State(state): State<ServeState>,
+    ext_span: Option<Extension<ActiveRequestSpan>>,
+    ApiJson(req): ApiJson<ChatCompletionRequest>,
+) -> Response {
+    let span = ext_span.map_or_else(ActiveRequestSpan::disabled, |Extension(s)| s);
+    let guard = state.metrics.start_request(EndpointKind::Tokenize);
+    let (enable_thinking, _budget) = crate::sampling_defaults::resolve_openai_thinking_controls(
+        req.enable_thinking,
+        req.thinking_token_budget,
+        req.thinking.as_ref(),
+    );
+    let prepared = match prepare_chat_prompt(
+        &state.chat_renderer,
+        state.parser_family,
+        ChatPromptInput {
+            messages: req.messages,
+            tools: req.tools,
+            tool_choice: req.tool_choice,
+            parallel_tool_calls: req.parallel_tool_calls,
+            response_format: req.response_format,
+            enable_thinking,
+            reasoning_effort: req.reasoning_effort,
+            chat_template_kwargs: req.chat_template_kwargs,
+            add_generation_prompt: true,
+            min_pixels: req.min_pixels,
+            max_pixels: req.max_pixels,
+        },
+    ) {
+        Ok(p) => p,
+        Err(err) => return bad_request(guard, err),
+    };
+    let encoded = match encode_chat_prompt(
+        &state,
+        &span,
+        &prepared.tmpl_msgs,
+        &prepared.rendered,
+        prepared.request_bounds,
+    )
+    .await
+    {
+        Ok(e) => e,
+        Err(err) => return bad_request(guard, err),
+    };
+    let features = if encoded.vision_images.is_empty() {
+        Value::Null
+    } else {
+        let hashes: Vec<String> = encoded
+            .vision_images
+            .iter()
+            .map(|i| format!("{:016x}", i.content_hash))
+            .collect();
+        let places: Vec<Value> = encoded
+            .vision_images
+            .iter()
+            .map(|i| serde_json::json!({"offset": i.token_offset, "length": i.num_vision_tokens}))
+            .collect();
+        serde_json::json!({"mm_hashes": {"image": hashes}, "mm_placeholders": {"image": places}})
+    };
+    guard.finish_ok();
+    Json(serde_json::json!({"token_ids": encoded.prompt_tokens, "features": features}))
+        .into_response()
+}
+
+/// Live prefix residency probe (`POST /prefix_cache_probe`): how many leading prompt tokens this
+/// engine would reuse for `token_ids` right now. Read-only; answers "unknown" if the scheduler does
+/// not reply within `ONECAT_PREFIX_PROBE_TIMEOUT_MS` (default 30) or the request carries multimodal features (not resolvable from token ids).
+pub async fn prefix_cache_probe_handler(
+    State(state): State<ServeState>,
+    ApiJson(req): ApiJson<Value>,
+) -> Response {
+    let instance_id = req.get("instance_id").and_then(Value::as_str).unwrap_or("");
+    if instance_id != prefix_instance_id() {
+        return openai_error(
+            StatusCode::CONFLICT,
+            "stale_instance",
+            "instance_id does not match this engine process",
+        );
+    }
+    let prompt_tokens = req.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let tokens: Option<Vec<i32>> = req.get("token_ids").and_then(|v| {
+        v.as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_i64().map(|t| t as i32)).collect())
+    });
+    let has_mm = req
+        .get("mm_features")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let Some(tokens) = tokens.filter(|t| !t.is_empty() && !has_mm) else {
+        return Json(serde_json::json!({"requires_tokens": true, "instance_id": instance_id}))
+            .into_response();
+    };
+    match state
+        .engine
+        .probe_prefix_tokens(tokens, prefix_probe_timeout())
+        .await
+    {
+        Some(cached) => Json(serde_json::json!({
+            "cached_tokens": cached.min(prompt_tokens),
+            "instance_id": instance_id,
+        }))
+        .into_response(),
+        None => Json(serde_json::json!({"requires_tokens": true, "instance_id": instance_id}))
+            .into_response(),
+    }
+}
+
+/// The scheduler answers probes between steps, so a replica in a long prefill step cannot reply
+/// promptly; bound the wait (the router falls back to its learned hint index on "unknown").
+fn prefix_probe_timeout() -> std::time::Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("ONECAT_PREFIX_PROBE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30)
+    }))
+}
+
+fn prefix_instance_id() -> &'static str {
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| uuid::Uuid::new_v4().simple().to_string())
 }
 
 fn resolve_enable_thinking(
