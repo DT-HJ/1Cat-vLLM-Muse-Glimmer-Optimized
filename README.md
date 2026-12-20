@@ -40,8 +40,8 @@ Measurement conditions: **TP2** on **2 × Tesla V100-PCIE-32GB (SM70, PCIe PIX, 
 | Model | Checkpoint | Notes |
 | --- | --- | --- |
 | **Muse Glimmer 1.5 (30B, NVFP4 QAD)** | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Official NVFP4 weights + NVFP4 KV scheme |
-| **DFlash-2 drafter** | TBD (companion `*-assistant` checkpoint) | `K = 7`, FP8 E4M3 KV in SWA ring pool |
-| **Vision encoder** | TBD (companion `*-vision` checkpoint) | Up to 8 images/request, `head_dim = 96` HMMA SDPA |
+| **DFlash-2 drafter** | [`meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) | `K = 7`, FP8 E4M3 KV in SWA ring pool |
+| **Vision encoder** | Included in the NVFP4 checkpoint above (quantized perception encoder; no separate companion checkpoint) | Up to 8 images/request, `head_dim = 96` HMMA SDPA |
 
 ## Quality & Verification
 
