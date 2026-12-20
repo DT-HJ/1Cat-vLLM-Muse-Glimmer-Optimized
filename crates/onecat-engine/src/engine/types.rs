@@ -508,6 +508,7 @@ pub(super) struct RankInitReport {
     pub(super) usable_gdn_slots: usize,
     pub(super) num_gdn_prefix_slots: usize,
     pub(super) gdn_prefix_slot_start: i32,
+    pub(super) multi_seq_prefill_cap: Option<usize>,
     pub(super) graph_max_kv_len: i32,
     pub(super) kv_host_bytes_per_block: usize,
     pub(super) gdn_host_bytes_per_slot: usize,

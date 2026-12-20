@@ -247,6 +247,7 @@ pub struct ContinuousScheduler {
     pub(super) free_mtp_slots: VecDeque<i32>,
     pub(super) max_concurrency: usize,
     pub(super) prefill_chunk: usize,
+    pub(super) multi_seq_prefill_cap: Option<usize>,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
@@ -317,6 +318,7 @@ impl ContinuousScheduler {
             free_mtp_slots,
             max_concurrency: max_conc,
             prefill_chunk: prefill_chunk.max(1),
+            multi_seq_prefill_cap: None,
             max_context,
             allow_prefix_reuse,
             disable_local_prefill_prefix_reuse: false,
@@ -419,6 +421,13 @@ impl ContinuousScheduler {
     /// Enables cached prompt-history seeding for model-free N-gram lookup drafters on prefix hits.
     pub fn with_ngram_prefix_seed(mut self, enabled: bool) -> Self {
         self.uses_ngram_prefix_seed = enabled;
+        self
+    }
+
+    /// Limits per-sequence chunks when multiple sequences share a prefill step so at most one
+    /// sequence per step exceeds `cap` (keeping single-big-ring SWA managers valid).
+    pub fn with_multi_seq_prefill_cap(mut self, cap: Option<usize>) -> Self {
+        self.multi_seq_prefill_cap = cap.filter(|&c| c > 0);
         self
     }
 

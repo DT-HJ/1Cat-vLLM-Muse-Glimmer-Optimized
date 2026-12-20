@@ -60,6 +60,7 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         usable_gdn_slots: 32,
         num_gdn_prefix_slots: 0,
         gdn_prefix_slot_start: 33,
+        multi_seq_prefill_cap: None,
         graph_max_kv_len: 128,
         kv_host_bytes_per_block: 0,
         gdn_host_bytes_per_slot: 0,

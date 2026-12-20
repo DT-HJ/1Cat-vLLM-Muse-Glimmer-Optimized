@@ -347,6 +347,13 @@ pub trait ModelRunner: Send {
         (self.usable_gdn_slots() + 1) as i32
     }
 
+    /// Optional per-sequence prefill token cap when packing multiple sequences into one step.
+    /// Models with a single large SWA ring (`big_ring`) return `Some(small_step_cap)` so at most
+    /// one sequence per step may exceed the small ring capacity.
+    fn multi_seq_prefill_cap(&self) -> Option<usize> {
+        None
+    }
+
     /// Restores recurrent states from dedicated prefix-snapshot slots `(src_prefix, dst_active_log)`
     /// via async D2D copies BEFORE a step prepares/executes.
     fn restore_gdn_states(&mut self, _copies: &[(i32, i32)], _stream: OnecatStream) -> Result<()> {

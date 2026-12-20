@@ -364,6 +364,10 @@ impl OnecatEngine {
             prefill_lane: plan.prefill_lane.enabled.then(|| plan.prefill_lane.clone()),
             scheduler_policy: plan.scheduler,
         };
+        let multi_seq_prefill_cap = reports
+            .iter()
+            .filter_map(|r| r.multi_seq_prefill_cap)
+            .min();
         let scheduler = sched_cfg
             .build(
                 usable_kv_blocks,
@@ -375,6 +379,7 @@ impl OnecatEngine {
                 kv_host_bytes_per_block,
                 gdn_host_bytes_per_slot,
             )
+            .with_multi_seq_prefill_cap(multi_seq_prefill_cap)
             .with_captured_spec_ks(captured_spec_ks);
 
         let coord_shared = Arc::clone(&shared);

@@ -750,6 +750,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_gdn_prefix_slots: runner.num_gdn_prefix_slots(),
         gdn_prefix_slot_start: runner.gdn_prefix_slot_start(),
+        multi_seq_prefill_cap: runner.multi_seq_prefill_cap(),
         graph_max_kv_len: runner.graph_max_kv_len(),
         kv_host_bytes_per_block: runner.kv_host_bytes_per_block(),
         gdn_host_bytes_per_slot: runner.gdn_host_bytes_per_slot(),

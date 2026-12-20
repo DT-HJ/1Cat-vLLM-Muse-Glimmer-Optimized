@@ -133,3 +133,45 @@ fn pp_concurrent_long_prompts_stream_full_body_waves_then_finish_together() {
     assert_eq!(intermediate_steps, 7);
     assert_eq!(finishing_steps, 1);
 }
+
+#[test]
+fn multi_seq_prefill_cap_isolates_large_sequence_to_single_seq_step() {
+    let kv = PagedKvPool::new(4096, 16, false);
+    let mut sched = ContinuousScheduler::new(kv, 16, 8, 16384, 32768, false, 7, 8, vec![63])
+        .with_multi_seq_prefill_cap(Some(2048));
+    let mut _rxs = Vec::new();
+    for id in 1..=6u64 {
+        let (mut r, rx) = make_req(id, 6000);
+        r.prompt_tokens = (0..6000)
+            .map(|i| ((i + id as usize * 13) % 500) as i32 + 1)
+            .collect();
+        sched.enqueue(r);
+        _rxs.push(rx);
+    }
+    let ScheduledWork::Standard(step) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill step");
+    };
+    assert_eq!(step.seqs.len(), 1);
+    assert_eq!(step.input.num_tokens, 6000);
+}
+
+#[test]
+fn multi_seq_prefill_cap_limits_followup_sequence_to_cap() {
+    let kv = PagedKvPool::new(4096, 16, false);
+    let mut sched = ContinuousScheduler::new(kv, 16, 8, 16384, 32768, false, 7, 8, vec![63])
+        .with_multi_seq_prefill_cap(Some(2048));
+    let (short_r, _rxs) = make_req(1, 500);
+    let (mut long_r, _rxl) = make_req(2, 6000);
+    long_r.prompt_tokens = (0..6000).map(|i| ((i + 17) % 500) as i32 + 1).collect();
+    sched.enqueue(short_r);
+    sched.enqueue(long_r);
+
+    let ScheduledWork::Standard(step) = sched.schedule_next().unwrap() else {
+        panic!("expected prefill step");
+    };
+    assert_eq!(step.seqs.len(), 2);
+    assert_eq!(step.seqs[0].chunk_tokens, 500);
+    assert_eq!(step.seqs[1].chunk_tokens, 2048);
+    let big_count = step.seqs.iter().filter(|s| s.chunk_tokens > 2048).count();
+    assert_eq!(big_count, 0);
+}

@@ -30,6 +30,11 @@ impl ModelRunner for MuseGlimmerRank {
         self.vision
             .stage_prefill(input.is_pure_decode, &input.vision_inputs)?;
         self.step_io.validate_step(input)?;
+        if let Some(ref mut df) = self.dflash2 {
+            // `upload_step` overwrites `self.step_io.d_block_table` (possibly with another
+            // sequence's blocks and stride), so DFlash-2's diff cache must be invalidated.
+            df.invalidate_bt_cache();
+        }
         self.step_io.upload_step(input, |s| s, stream)?;
         if let Some(swa) = self.swa_ring.as_mut() {
             self.step_io.unregister_decode_ring();
@@ -51,6 +56,9 @@ impl ModelRunner for MuseGlimmerRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        if let Some(ref mut df) = self.dflash2 {
+            df.invalidate_bt_cache();
+        }
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.shared.kv_arena.dummy_block,
@@ -73,6 +81,9 @@ impl ModelRunner for MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         debug_assert!(input.is_pure_decode);
+        if let Some(ref mut df) = self.dflash2 {
+            df.invalidate_bt_cache();
+        }
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
@@ -205,6 +216,13 @@ impl ModelRunner for MuseGlimmerRank {
     #[inline]
     fn gdn_prefix_slot_start(&self) -> i32 {
         (self.usable_gdn_slots() + 1) as i32
+    }
+
+    #[inline]
+    fn multi_seq_prefill_cap(&self) -> Option<usize> {
+        self.swa_ring
+            .as_ref()
+            .and_then(|swa| swa.big_ring.map(|_| swa.small_step_cap))
     }
 
     fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {

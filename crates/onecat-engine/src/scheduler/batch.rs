@@ -82,7 +82,11 @@ impl ContinuousScheduler {
             if eff_left == 0 {
                 continue;
             }
-            let chunk = self.choose_prefill_chunk(idx, eff_left, remaining_budget);
+            let seq_budget = match self.multi_seq_prefill_cap {
+                Some(cap) if !seqs.is_empty() => remaining_budget.min(cap),
+                _ => remaining_budget,
+            };
+            let chunk = self.choose_prefill_chunk(idx, eff_left, seq_budget);
             if !self.can_ensure_kv(seq_id, start, chunk) {
                 continue;
             }
@@ -223,6 +227,12 @@ impl ContinuousScheduler {
             let bt = self.kv_pool.block_table(seq_id).unwrap_or(&[]).to_vec();
             max_blocks = max_blocks.max(bt.len());
             block_tables_tmp.push(bt);
+
+            // A sequence exceeding `multi_seq_prefill_cap` owns the dedicated big SWA ring and
+            // must run as a single-sequence step (also preserves overlap prefill + drafter tap sync).
+            if self.multi_seq_prefill_cap.is_some_and(|cap| chunk > cap) {
+                break;
+            }
         }
 
         if seqs.is_empty() {
