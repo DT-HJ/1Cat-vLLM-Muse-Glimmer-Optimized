@@ -696,7 +696,6 @@ fn compute_generic_vram_budget(
                 config.max_concurrency.clamp(1, 64),
                 num_prefix_slots,
             );
-            let swa_fixed = layout.total_swa_fixed_bytes as u64;
             let extra_scratch = (if mtp_steps > 0 { 640 } else { 256 }
                 + if model_cfg.loop_extra_kv_layers > 0 {
                     192
@@ -704,12 +703,16 @@ fn compute_generic_vram_budget(
                     0
                 })
                 * MIB;
-            let fixed_reserve = swa_fixed.saturating_add(extra_scratch);
+            let fixed_reserve = (layout.total_swa_fixed_bytes as u64).saturating_add(extra_scratch);
             (
                 kv_cache_bytes.saturating_sub(fixed_reserve),
                 fixed_reserve,
                 (layout.total_global_bytes_per_block as u64).max(1),
             )
+        } else if let Some(b) =
+            crate::glimmer_layout::glimmer_hybrid_budget(config, model_cfg, prefill_chunk, kv_cache_bytes)
+        {
+            b
         } else {
             (
                 kv_cache_bytes,

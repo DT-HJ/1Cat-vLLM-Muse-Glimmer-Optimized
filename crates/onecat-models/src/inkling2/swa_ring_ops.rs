@@ -8,7 +8,7 @@ use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatStream};
 use crate::blocks::PagedKvArena;
 
 #[inline]
-pub(super) fn live_tail_block_range(
+pub(crate) fn live_tail_block_range(
     seq_len: usize,
     window: usize,
     block_size: usize,
@@ -31,7 +31,7 @@ pub(super) fn live_tail_block_range(
 
 /// Splits a `[start_blk .. end_blk)` logical block range into at most 2 contiguous physical
 #[inline]
-pub(super) fn ring_tail_runs(
+pub(crate) fn ring_tail_runs(
     ring_base: usize,
     ring_blocks: usize,
     start_blk: usize,
@@ -47,7 +47,7 @@ pub(super) fn ring_tail_runs(
 }
 
 /// Copies `num_blks` contiguous blocks across every layer from `src[src_blk..]` to `dst[dst_blk..]`.
-pub(super) fn copy_kv_blocks_d2d(
+pub(crate) fn copy_kv_blocks_d2d(
     src: &PagedKvArena,
     src_blk: usize,
     dst: &PagedKvArena,

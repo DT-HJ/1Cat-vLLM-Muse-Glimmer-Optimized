@@ -6,7 +6,8 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
-pub mod inkling2_layout;
+pub mod glimmer_layout;
+mod inkling2_layout;
 pub mod lane;
 pub mod mistral5_config;
 pub mod model_config;
@@ -35,4 +36,5 @@ pub use scheduler_config::{
     MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
     PdRole, RadixEvictionPolicyKind, SchedulePolicyKind, SchedulerPolicyConfig,
 };
+pub use glimmer_layout::{GLIMMER_SWA_WINDOW, glimmer_hybrid_kv_enabled, glimmer_layer_split};
 pub use vram_budget::{DEFAULT_AUTO_MAX_CONCURRENCY, format_tight_capacity_warning};

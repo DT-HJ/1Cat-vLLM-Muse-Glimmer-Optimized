@@ -13,18 +13,18 @@ use crate::blocks::PagedKvArena;
 use crate::{MtpRoundInput, StepInput};
 
 /// Computes the exact `(start_blk, count)` logical block range covering every live token in
-pub(super) use super::swa_ring_ops::{copy_kv_blocks_d2d, live_tail_block_range, ring_tail_runs};
+pub(crate) use super::swa_ring_ops::{copy_kv_blocks_d2d, live_tail_block_range, ring_tail_runs};
 
-pub(super) struct SwaRingManager {
-    pub(super) arena: PagedKvArena,
+pub(crate) struct SwaRingManager {
+    pub(crate) arena: PagedKvArena,
     prefix_arena: Option<PagedKvArena>,
-    pub(super) ring_blocks: usize,
-    pub(super) tail_blocks: usize,
-    pub(super) max_swa_window: usize,
-    pub(super) block_size: usize,
-    pub(super) num_active_rings: usize,
-    pub(super) dummy_ring: usize,
-    pub(super) dummy_state_slot: i32,
+    pub(crate) ring_blocks: usize,
+    pub(crate) tail_blocks: usize,
+    pub(crate) max_swa_window: usize,
+    pub(crate) block_size: usize,
+    pub(crate) num_active_rings: usize,
+    pub(crate) dummy_ring: usize,
+    pub(crate) dummy_state_slot: i32,
     prefix_slot_start: i32,
     num_prefix_slots: usize,
     prefix_seq_len: Vec<usize>,
@@ -43,8 +43,8 @@ pub(super) struct SwaRingManager {
     max_batch: usize,
     max_step_tokens: usize,
     max_blocks_per_seq_cap: usize,
-    pub(super) d_block_table: DeviceBuffer,
-    pub(super) d_slot_mapping: DeviceBuffer,
+    pub(crate) d_block_table: DeviceBuffer,
+    pub(crate) d_slot_mapping: DeviceBuffer,
     h_block_table: Vec<i32>,
     h_slot_mapping: Vec<i32>,
     /// Last MTP verify round `(old_state_slot, base_kv_len, candidate_out_state_slots)` for O(1)
@@ -54,7 +54,7 @@ pub(super) struct SwaRingManager {
 
 impl SwaRingManager {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn alloc(
+    pub(crate) fn alloc(
         sess: &Session,
         num_swa_layers: usize,
         num_active_rings: usize,
@@ -144,22 +144,22 @@ impl SwaRingManager {
     }
 
     #[inline]
-    pub(super) fn d_block_table_ptr(&self) -> *const i32 {
+    pub(crate) fn d_block_table_ptr(&self) -> *const i32 {
         self.d_block_table.as_ptr() as *const i32
     }
 
     #[inline]
-    pub(super) fn d_slot_mapping_ptr(&self) -> *const i32 {
+    pub(crate) fn d_slot_mapping_ptr(&self) -> *const i32 {
         self.d_slot_mapping.as_ptr() as *const i32
     }
 
     #[inline]
-    pub(super) fn d_slot_mapping_dev_ptr(&self) -> DevicePtr {
+    pub(crate) fn d_slot_mapping_dev_ptr(&self) -> DevicePtr {
         DevicePtr::from_buf(&self.d_slot_mapping)
     }
 
     /// Maps `state_slot` to its active SWA ring (allocating one from `free_rings` on first use).
-    pub(super) fn bind_slot(&mut self, state_slot: i32) -> Result<usize> {
+    pub(crate) fn bind_slot(&mut self, state_slot: i32) -> Result<usize> {
         if state_slot < 0 || state_slot == self.dummy_state_slot {
             return Ok(self.dummy_ring);
         }
@@ -191,7 +191,7 @@ impl SwaRingManager {
     }
 
     /// Resets logical sequence-length tracking and bumps generation IDs for newly started `slots`.
-    pub(super) fn reset_slots(&mut self, slots: &[i32]) {
+    pub(crate) fn reset_slots(&mut self, slots: &[i32]) {
         for &s in slots {
             if s >= 0 && s != self.dummy_state_slot {
                 let idx = s as usize;
@@ -204,7 +204,7 @@ impl SwaRingManager {
     }
 
     /// Releases active SWA rings owned by finished/cancelled/preempted `slots`.
-    pub(super) fn release_slots(&mut self, slots: &[i32]) {
+    pub(crate) fn release_slots(&mut self, slots: &[i32]) {
         for &s in slots {
             if s >= 0 && s != self.dummy_state_slot {
                 let idx = s as usize;
@@ -225,7 +225,7 @@ impl SwaRingManager {
     }
 
     /// Transfers ring ownership from `old_slot` to `new_slot` in O(1) (0 GPU bytes copied)
-    pub(super) fn migrate_slot(&mut self, old_slot: i32, new_slot: i32) {
+    pub(crate) fn migrate_slot(&mut self, old_slot: i32, new_slot: i32) {
         if old_slot == new_slot || old_slot < 0 || old_slot == self.dummy_state_slot {
             return;
         }
@@ -256,7 +256,7 @@ impl SwaRingManager {
 
     /// Computes physical SWA slot for `(ring, logical_pos)`.
     #[inline]
-    pub(super) fn phys_slot(&self, ring: usize, pos: i32) -> i32 {
+    pub(crate) fn phys_slot(&self, ring: usize, pos: i32) -> i32 {
         let p = pos.max(0) as usize;
         let lb = p / self.block_size;
         let off = p % self.block_size;
@@ -274,7 +274,7 @@ impl SwaRingManager {
     }
 
     /// Stages SWA `block_table` and `slot_mapping` for an eager prefill or decode step.
-    pub(super) fn stage_step(&mut self, input: &StepInput, stream: OnecatStream) -> Result<()> {
+    pub(crate) fn stage_step(&mut self, input: &StepInput, stream: OnecatStream) -> Result<()> {
         let num_seqs = input.num_seqs.max(0) as usize;
         let num_tokens = input.num_tokens.max(0) as usize;
         let stride = input.max_blocks_per_seq.max(1) as usize;
@@ -337,7 +337,7 @@ impl SwaRingManager {
     }
 
     /// Stages dummy SWA metadata for pure-decode CUDA Graph capture.
-    pub(super) fn stage_graph_capture(
+    pub(crate) fn stage_graph_capture(
         &mut self,
         bucket_size: usize,
         stride: usize,
@@ -360,8 +360,28 @@ impl SwaRingManager {
         Ok(())
     }
 
+    /// Stages dummy SWA metadata for capturing a speculative-verify CUDA Graph
+    /// (`bucket_size` rows x `k1` tokens each).
+    pub(crate) fn stage_verify_capture(
+        &mut self,
+        bucket_size: usize,
+        k1: usize,
+        stride: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.stage_graph_capture(bucket_size, stride, stream)?;
+        let total = (bucket_size * k1).min(self.max_step_tokens);
+        let dummy_slot = self.phys_slot(self.dummy_ring, 0);
+        self.h_slot_mapping[..total].fill(dummy_slot);
+        if total > 0 {
+            self.d_slot_mapping
+                .copy_from_host_slice(&self.h_slot_mapping[..total], stream)?;
+        }
+        Ok(())
+    }
+
     /// Stages padded SWA metadata for pure-decode CUDA Graph replay.
-    pub(super) fn stage_graph_replay(
+    pub(crate) fn stage_graph_replay(
         &mut self,
         input: &StepInput,
         bucket_size: usize,
@@ -412,7 +432,7 @@ impl SwaRingManager {
     }
 
     /// Stages SWA `block_table` and `slot_mapping` for an MTP (DSpark or N-gram) verify round,
-    pub(super) fn stage_mtp_verify(
+    pub(crate) fn stage_mtp_verify(
         &mut self,
         round: &MtpRoundInput,
         eff_b: usize,
@@ -490,7 +510,7 @@ impl SwaRingManager {
     /// Commits O(1) SWA ring migration from `old_state_slot` to `chosen_out_state_slot`
     /// and reconciles `slot_seq_len` to the actual committed endpoint `base + acc + 1`
     /// rather than the proposed `base + k + 1` written during `stage_mtp_verify`.
-    pub(super) fn commit_mtp_sync(&mut self, accept_indices: &[i32]) {
+    pub(crate) fn commit_mtp_sync(&mut self, accept_indices: &[i32]) {
         let saved = std::mem::take(&mut self.last_mtp_slots);
         for (s, (old_slot, base_kv_len, cands)) in saved.into_iter().enumerate() {
             let acc = accept_indices.get(s).copied().unwrap_or(0).max(0) as usize;
@@ -520,7 +540,7 @@ impl SwaRingManager {
     }
 
     /// Saves the exact live SWA tail covering `[seq_len - W, seq_len)` from each
-    pub(super) fn save_prefix_tails(
+    pub(crate) fn save_prefix_tails(
         &mut self,
         copies: &[(i32, i32)],
         defer_dspark: bool,
@@ -582,7 +602,7 @@ impl SwaRingManager {
     }
 
     /// Flushes deferred DSpark SWA tail snapshots right after `dspark_prefill_sync_impl` commits
-    pub(super) fn flush_dspark_prefix_saves(
+    pub(crate) fn flush_dspark_prefix_saves(
         &mut self,
         dspark_src: &PagedKvArena,
         dspark_prefix: &PagedKvArena,
@@ -633,7 +653,7 @@ impl SwaRingManager {
     }
 
     /// Validates that every requested `(src_prefix, _)` snapshot is finalized before any
-    pub(super) fn validate_prefix_restores(&self, copies: &[(i32, i32)]) -> Result<()> {
+    pub(crate) fn validate_prefix_restores(&self, copies: &[(i32, i32)]) -> Result<()> {
         if self.prefix_arena.is_none() {
             return Ok(());
         }
@@ -651,7 +671,7 @@ impl SwaRingManager {
     }
 
     /// Restores the saved live SWA tail from each `(src_prefix, dst_active)` snapshot into
-    pub(super) fn restore_prefix_tails(
+    pub(crate) fn restore_prefix_tails(
         &mut self,
         copies: &[(i32, i32)],
         dspark_arenas: Option<(&PagedKvArena, &PagedKvArena)>,

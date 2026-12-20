@@ -16,6 +16,7 @@ use crate::{
 use super::MuseGlimmerRank;
 use super::layers::forward_backbone;
 use super::types::StepPtrs;
+use crate::inkling2::swa_ring::SwaRingManager;
 
 impl MuseGlimmerRank {
     #[inline]
@@ -42,6 +43,7 @@ impl MuseGlimmerRank {
     fn verify_step_ptrs(
         df: &SharedDFlash2Engine,
         d_bt: DevicePtr,
+        swa: Option<&SwaRingManager>,
         has_rope_delta: bool,
     ) -> StepPtrs {
         StepPtrs {
@@ -55,6 +57,8 @@ impl MuseGlimmerRank {
             block_table: d_bt,
             seq_lens: df.ver_slot_ptr(3),
             query_start_loc: df.ver_slot_ptr(6),
+            swa_slot_mapping: swa.map_or_else(|| df.ver_slot_ptr(2), |m| m.d_slot_mapping_dev_ptr()),
+            swa_block_table: swa.map_or(d_bt, |m| DevicePtr::from_buf(&m.d_block_table)),
         }
     }
 
@@ -130,7 +134,16 @@ impl MuseGlimmerRank {
             .dflash2
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("MuseGlimmer DFlash-2 state not initialized"))?;
-        df.prepare_verify_capture_with_k(bucket_size, k, &self.step_io.d_block_table, stream)
+        df.prepare_verify_capture_with_k(bucket_size, k, &self.step_io.d_block_table, stream)?;
+        if let Some(swa) = self.swa_ring.as_mut() {
+            swa.stage_verify_capture(
+                bucket_size,
+                k + 1,
+                self.step_io.max_blocks_per_seq_cap,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn forward_verify_prepared(
@@ -148,8 +161,12 @@ impl MuseGlimmerRank {
         let verify_tokens = (bucket_size * k1) as i32;
         let df = self.df_ref()?;
         df.scatter_draft_tokens_to_verify(bucket_size, k, stream)?;
-        let ptrs =
-            Self::verify_step_ptrs(df, DevicePtr::from_buf(&self.step_io.d_block_table), false);
+        let ptrs = Self::verify_step_ptrs(
+            df,
+            DevicePtr::from_buf(&self.step_io.d_block_table),
+            self.swa_ring.as_ref(),
+            false,
+        );
         let _ = forward_backbone(
             sess,
             comm,
@@ -164,6 +181,7 @@ impl MuseGlimmerRank {
             self.shared.graph_max_kv_len,
             self.step_io.max_blocks_per_seq_cap as i32,
             &ptrs,
+            self.swa_ring.as_ref().map(|m| &m.arena),
             None,
             stream,
         )?;
@@ -243,6 +261,10 @@ impl MuseGlimmerRank {
             )?
         };
         self.has_rope_pos_delta = layout.has_rope_delta;
+        if let Some(swa) = self.swa_ring.as_mut() {
+            self.step_io.unregister_decode_ring();
+            let _ = swa.stage_mtp_verify(round, layout.eff_b, layout.dst_stride, stream)?;
+        }
 
         let verify_lm_in_graph = layout.use_graph && self.lm_head.can_capture_argmax(comm);
         if layout.use_graph {
@@ -253,6 +275,7 @@ impl MuseGlimmerRank {
             let ptrs = Self::verify_step_ptrs(
                 df,
                 DevicePtr::from_buf(&self.step_io.d_block_table),
+                self.swa_ring.as_ref(),
                 layout.has_rope_delta,
             );
             let _ = forward_backbone(
@@ -269,6 +292,7 @@ impl MuseGlimmerRank {
                 round.max_kv_len,
                 layout.dst_stride as i32,
                 &ptrs,
+                self.swa_ring.as_ref().map(|m| &m.arena),
                 None,
                 stream,
             )?;
@@ -360,6 +384,9 @@ impl MuseGlimmerRank {
         stream: OnecatStream,
     ) -> Result<()> {
         let has_rope_delta = self.has_rope_pos_delta;
+        if let Some(swa) = self.swa_ring.as_mut() {
+            swa.commit_mtp_sync(&sync.accept_indices);
+        }
         let df = self
             .dflash2
             .as_mut()

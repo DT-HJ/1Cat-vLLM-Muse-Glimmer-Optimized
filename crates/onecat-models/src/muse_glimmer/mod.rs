@@ -39,7 +39,10 @@ use crate::blocks::{
 use self::layers::forward_backbone;
 use self::vision::GlimmerVisionState;
 pub use self::types::muse_glimmer_spec_widths_for_bucket;
-use self::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
+use self::types::{
+    KvLoc, MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs,
+};
+use crate::inkling2::swa_ring::SwaRingManager;
 
 const FP16_ONE_BITS: u16 = 0x3C00;
 const DFLASH2_MAX_BATCH_CAP: usize = 32;
@@ -60,6 +63,9 @@ pub struct MuseGlimmerRank {
     /// exact full-vocab FP16 logits of all its token rows (rank 0 writes, all ranks gather).
     logit_dump: Option<LogitDump>,
     vision: GlimmerVisionState,
+    /// Hybrid KV: per-sequence SWA ring arena for the sliding-window layers (None = all-paged).
+    swa_ring: Option<SwaRingManager>,
+    num_prefix_state_slots: usize,
 }
 
 struct LogitDump {
@@ -247,22 +253,63 @@ impl MuseGlimmerRank {
             stream,
         )?;
 
+        // Hybrid KV: sliding-window layers use a bounded per-sequence ring; only the global
+        // layers draw from the shared paged pool.
+        let hybrid_kv = onecat_plan::glimmer_hybrid_kv_enabled();
+        let num_layers_total = meta.num_hidden_layers;
+        let swa_layer_ids: Vec<usize> = if hybrid_kv {
+            (0..num_layers_total)
+                .filter(|&i| layers[i].sliding_window > 0)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let num_swa = swa_layer_ids.len();
+        let num_global = num_layers_total - num_swa;
+        let mut kv_loc = Vec::with_capacity(num_layers_total);
+        let (mut gi, mut si) = (0usize, 0usize);
+        for i in 0..num_layers_total {
+            if swa_layer_ids.binary_search(&i).is_ok() {
+                kv_loc.push(KvLoc::Swa(si));
+                si += 1;
+            } else {
+                kv_loc.push(KvLoc::Global(gi));
+                gi += 1;
+            }
+        }
+        let num_prefix_state_slots = if hybrid_kv && plan.enable_prefix_cache { 16usize } else { 0 };
+        let max_swa_window = meta.sliding_window;
+        let swa_layout = onecat_plan::Inkling2CacheLayout::resolve(
+            num_global,
+            num_swa,
+            0,
+            0,
+            plan.kv_codec,
+            block_size,
+            local_kv_heads as usize,
+            head_dim as usize,
+            if num_swa > 0 { max_swa_window } else { 0 },
+            max_step_tokens,
+            max_batch,
+            num_prefix_state_slots,
+        );
         let total_kv_blocks = budget_shared_kv_blocks(
             sess,
             &arena,
             plan,
             tp,
-            meta.num_hidden_layers,
+            num_global,
             block_size,
             local_kv_heads as usize,
             head_dim as usize,
             df_meta.as_ref(),
             df_max_batch,
             max_step_tokens,
+            swa_layout.total_swa_fixed_bytes,
         )?;
         let kv_arena = PagedKvArena::alloc(
             sess,
-            meta.num_hidden_layers,
+            num_global,
             total_kv_blocks,
             block_size,
             local_kv_heads as usize,
@@ -291,6 +338,34 @@ impl MuseGlimmerRank {
             },
             stream,
         )?;
+
+        let swa_ring = if num_swa > 0 {
+            let usable_state_slots = df_meta.as_ref().map_or(max_batch, |_| {
+                max_batch + 2 + df_max_batch * (df_steps + 1)
+            });
+            Some(SwaRingManager::alloc(
+                sess,
+                num_swa,
+                swa_layout.num_active_rings,
+                swa_layout.ring_blocks,
+                swa_layout.tail_blocks,
+                max_swa_window,
+                block_size,
+                local_kv_heads as usize,
+                head_dim as usize,
+                plan.kv_codec,
+                usable_state_slots + 1 + num_prefix_state_slots,
+                usable_state_slots as i32,
+                (usable_state_slots + 1) as i32,
+                num_prefix_state_slots,
+                max_batch,
+                max_step_tokens,
+                max_blocks_per_seq_cap,
+                stream,
+            )?)
+        } else {
+            None
+        };
 
         let dflash2 = if let Some(ref dm) = df_meta {
             Some(SharedDFlash2Engine::init(
@@ -371,6 +446,7 @@ impl MuseGlimmerRank {
             d_ones_h,
             d_ones_d,
             kv_arena,
+            kv_loc,
             graph_max_kv_len,
             use_direct_push,
         });
@@ -386,6 +462,8 @@ impl MuseGlimmerRank {
             capture_spec_k: df_steps,
             has_rope_pos_delta: false,
             vision,
+            swa_ring,
+            num_prefix_state_slots,
             logit_dump: match std::env::var("ONECAT_DUMP_LOGITS_FILE") {
                 Ok(path) if !path.is_empty() => Some(LogitDump {
                     writer: if rank == 0 {
@@ -523,6 +601,14 @@ impl MuseGlimmerRank {
             block_table: DevicePtr::from_buf(&self.step_io.d_block_table),
             seq_lens: DevicePtr::from_buf(&self.step_io.d_seq_lens),
             query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
+            swa_slot_mapping: self.swa_ring.as_ref().map_or_else(
+                || DevicePtr::from_buf(&self.step_io.d_slot_mapping),
+                |m| m.d_slot_mapping_dev_ptr(),
+            ),
+            swa_block_table: self.swa_ring.as_ref().map_or_else(
+                || DevicePtr::from_buf(&self.step_io.d_block_table),
+                |m| DevicePtr::from_buf(&m.d_block_table),
+            ),
         };
         let completed = forward_backbone(
             sess,
@@ -538,6 +624,7 @@ impl MuseGlimmerRank {
             max_kv_len,
             max_blocks_per_seq,
             &ptrs,
+            self.swa_ring.as_ref().map(|m| &m.arena),
             cancel,
             stream,
         )?;
@@ -573,6 +660,7 @@ fn budget_shared_kv_blocks(
     df_meta: Option<&DFlash2Meta>,
     df_max_batch: usize,
     max_step_tokens: usize,
+    fixed_bytes: usize,
 ) -> Result<usize> {
     let main_data =
         (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
@@ -604,9 +692,11 @@ fn budget_shared_kv_blocks(
     let plan_budget = (plan.vram.kv_cache_bytes as usize)
         .saturating_sub(weight_delta)
         .saturating_sub(df_scratch)
+        .saturating_sub(fixed_bytes)
         .saturating_sub(graph_headroom);
     let live_budget = free_now
         .saturating_sub(df_scratch)
+        .saturating_sub(fixed_bytes)
         .saturating_sub(graph_headroom);
     let usable_bytes = plan_budget.min(live_budget);
     let blocks = (usable_bytes / per_blk).min(plan.vram.num_kv_blocks.max(1));

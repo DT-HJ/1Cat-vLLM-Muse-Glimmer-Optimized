@@ -74,6 +74,8 @@ pub(super) struct MuseGlimmerShared {
     pub(super) d_ones_h: DeviceBuffer,
     pub(super) d_ones_d: DeviceBuffer,
     pub(super) kv_arena: PagedKvArena,
+    /// Per-layer location of the KV storage: global paged pool or the SWA ring arena.
+    pub(super) kv_loc: Vec<KvLoc>,
     pub(super) graph_max_kv_len: i32,
     pub(super) use_direct_push: bool,
 }
@@ -87,6 +89,18 @@ pub(super) struct StepPtrs {
     pub(super) block_table: DevicePtr,
     pub(super) seq_lens: DevicePtr,
     pub(super) query_start_loc: DevicePtr,
+    /// SWA-ring metadata; equals `slot_mapping`/`block_table` when hybrid KV is off.
+    pub(super) swa_slot_mapping: DevicePtr,
+    pub(super) swa_block_table: DevicePtr,
+}
+
+/// Where a layer's K/V lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KvLoc {
+    /// Index into the shared paged pool (`MuseGlimmerShared::kv_arena`).
+    Global(usize),
+    /// Index into the per-sequence SWA ring arena.
+    Swa(usize),
 }
 
 /// Pre-allocated activation and workspace scratch buffers (zero runtime `cudaMalloc`).
