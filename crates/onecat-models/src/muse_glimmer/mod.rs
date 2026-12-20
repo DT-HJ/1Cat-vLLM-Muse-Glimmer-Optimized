@@ -7,6 +7,7 @@ mod dflash2;
 mod layers;
 mod runner;
 mod types;
+mod vision;
 
 use std::fs;
 use std::io::{BufWriter, Write};
@@ -36,6 +37,7 @@ use crate::blocks::{
 };
 
 use self::layers::forward_backbone;
+use self::vision::GlimmerVisionState;
 pub use self::types::muse_glimmer_spec_widths_for_bucket;
 use self::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
 
@@ -57,6 +59,7 @@ pub struct MuseGlimmerRank {
     /// Local KL-gate tool: when `ONECAT_DUMP_LOGITS_FILE` is set, every prefill step appends the
     /// exact full-vocab FP16 logits of all its token rows (rank 0 writes, all ranks gather).
     logit_dump: Option<LogitDump>,
+    vision: GlimmerVisionState,
 }
 
 struct LogitDump {
@@ -76,6 +79,13 @@ impl MuseGlimmerRank {
         let stream = sess.compute_stream();
         let tp = plan.tp_size.max(1);
         let meta = load_or_fallback_meta(&arena, model_cfg, tp, stream)?;
+        // Load the replicated perception encoder before KV sizing so its VRAM is accounted for.
+        let vision = GlimmerVisionState::load(
+            sess,
+            &model_cfg.sources.model_dir,
+            meta.hidden_size as i32,
+            stream,
+        )?;
 
         let vocab_size = meta.vocab_size as i32;
         let unpadded_vocab_size = meta.unpadded_vocab_size as i32;
@@ -375,6 +385,7 @@ impl MuseGlimmerRank {
             dflash2,
             capture_spec_k: df_steps,
             has_rope_pos_delta: false,
+            vision,
             logit_dump: match std::env::var("ONECAT_DUMP_LOGITS_FILE") {
                 Ok(path) if !path.is_empty() => Some(LogitDump {
                     writer: if rank == 0 {
@@ -520,6 +531,7 @@ impl MuseGlimmerRank {
             &self.scratch,
             self.dflash2.as_ref().map(|d| d.shared.as_ref()),
             self.dflash2.as_ref().map(|d| d.d_aux_taps.as_slice()),
+            Some(&mut self.vision),
             num_seqs,
             num_tokens,
             max_q_len,

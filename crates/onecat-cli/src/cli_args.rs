@@ -103,6 +103,19 @@ pub(crate) enum Commands {
         json: bool,
     },
 
+    /// Local test tool: encode one PPM image with the Muse-Glimmer perception encoder and dump FP16 embeddings.
+    #[command(hide = true)]
+    GlimmerVisionTest {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long)]
+        image: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        device: i32,
+    },
+
     /// Resolve and print the deterministic 10-line SM70ExecutionPlan without loading weights.
     Plan {
         #[arg(long)]

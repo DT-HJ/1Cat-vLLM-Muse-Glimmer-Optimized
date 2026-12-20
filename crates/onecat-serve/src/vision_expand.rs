@@ -10,17 +10,22 @@ use onecat_vision::deepseek_vit::plan_deepseek_v41_grid;
 use onecat_vision::{
     PIXTRAL_DEFAULT_IMAGE_BREAK_TOKEN_ID, PIXTRAL_DEFAULT_IMAGE_END_TOKEN_ID,
     PIXTRAL_DEFAULT_MAX_IMAGE_EDGE, RgbImage, VisionArch, VisionModelMetadata, fnv1a_64_image,
-    plan_pixtral_grid, resize_rgb_bicubic, resize_rgb_bilinear, smart_resize_grid,
+    plan_glimmer_grid, plan_pixtral_grid, resize_rgb_bicubic, resize_rgb_bilinear, smart_resize_grid,
 };
 
 use super::{AUDIO_PLACEHOLDER, VIDEO_PLACEHOLDER, VISION_PLACEHOLDER};
 
 pub(super) fn split_media_placeholders(text: &str) -> Vec<&str> {
+    // Templates that neutralise control sequences in caller text (Muse-Glimmer's `esc()` turns
+    // "<|" into "< |") hand the placeholders back in that deterministic escaped form.
+    let escaped: [String; 3] = [VISION_PLACEHOLDER, VIDEO_PLACEHOLDER, AUDIO_PLACEHOLDER]
+        .map(|ph| ph.replace("<|", "< |"));
     let mut segments = Vec::new();
     let mut rest = text;
     loop {
         let next = [VISION_PLACEHOLDER, VIDEO_PLACEHOLDER, AUDIO_PLACEHOLDER]
             .into_iter()
+            .chain(escaped.iter().map(String::as_str))
             .filter_map(|ph| rest.find(ph).map(|pos| (pos, ph.len())))
             .min_by_key(|&(pos, _)| pos);
         match next {
@@ -126,6 +131,28 @@ pub(super) fn expand_single_media_item(
         let chash = salt_content_hash(base_hash, prepped.width, prepped.height, gthw);
         let toff = push_vision_span(prompt_tokens, eff, n_tok);
         let mut v = VisionImageInput::new(prepped, chash, toff, n_tok);
+        v.grid_thw = Some(gthw);
+        return Ok((v, toff, gthw));
+    }
+    if !is_video && eff.arch == VisionArch::MuseGlimmer {
+        let max_tokens = if eff.max_image_tokens > 0 {
+            eff.max_image_tokens
+        } else {
+            onecat_vision::GLIMMER_DEFAULT_MAX_IMAGE_TOKENS
+        };
+        let g = plan_glimmer_grid(
+            first.height,
+            first.width,
+            eff.patch_size,
+            eff.merge_size,
+            max_tokens,
+        )?;
+        let gthw = [1i32, g.merged_h as i32, g.merged_w as i32];
+        let n_tok = g.merged_tokens();
+        let chash = salt_content_hash(base_hash, g.width, g.height, gthw);
+        let toff = push_vision_span(prompt_tokens, eff, n_tok);
+        let resized = resize_rgb_bicubic(&frames.remove(0), g.height, g.width)?;
+        let mut v = VisionImageInput::new(resized, chash, toff, n_tok);
         v.grid_thw = Some(gthw);
         return Ok((v, toff, gthw));
     }

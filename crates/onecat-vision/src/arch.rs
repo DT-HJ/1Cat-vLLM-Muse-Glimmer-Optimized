@@ -13,13 +13,16 @@ pub enum VisionArch {
     SiglipLlava,
     Inkling2,
     MistralPixtral,
+    MuseGlimmer,
 }
 
 impl VisionArch {
     /// Detects the vision adapter architecture from HuggingFace `model_type` or `architectures`.
     pub fn from_model_hint(hint: &str) -> Self {
         let lower = hint.to_ascii_lowercase();
-        if lower.contains("mistral5")
+        if lower.contains("muse_glimmer") || lower.contains("museglimmer") {
+            Self::MuseGlimmer
+        } else if lower.contains("mistral5")
             || lower.contains("nemochonk")
             || lower.contains("mistral_pixtral")
         {
@@ -82,6 +85,7 @@ impl VisionArch {
             Self::SiglipLlava => "siglip_llava",
             Self::Inkling2 => "inkling2_vision",
             Self::MistralPixtral => "mistral_pixtral",
+            Self::MuseGlimmer => "muse_glimmer",
         }
     }
 }
@@ -156,6 +160,20 @@ impl VisionAdapterConfig {
                 merge_size: 2,
                 min_pixels: 40 * 40,
                 max_pixels: 1280 * 40 * 40,
+                image_mean: [0.5, 0.5, 0.5],
+                image_std: [0.5, 0.5, 0.5],
+                use_mrope_3d: false,
+                interleaved_mrope: false,
+                mrope_section: [0, 0, 0],
+                merge_grouped_patches: true,
+            },
+            VisionArch::MuseGlimmer => Self {
+                arch,
+                patch_size: 14,
+                temporal_patch_size: 2,
+                merge_size: 2,
+                min_pixels: 28 * 28,
+                max_pixels: 4096 * 28 * 28,
                 image_mean: [0.5, 0.5, 0.5],
                 image_std: [0.5, 0.5, 0.5],
                 use_mrope_3d: false,

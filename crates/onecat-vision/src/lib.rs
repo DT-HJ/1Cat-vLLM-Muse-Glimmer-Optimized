@@ -10,6 +10,8 @@ pub mod arch;
 pub mod audio;
 pub mod deepseek_vit;
 pub mod gemma4_vit;
+pub mod glimmer_vit;
+pub mod glimmer_vit_gpu;
 pub mod inkling2_vit;
 pub mod load;
 pub mod mrope;
@@ -27,6 +29,11 @@ pub use audio::{
     MAX_AUDIO_SAMPLES, MAX_AUDIO_SECS, MelScale, decode_wav_mono_f32, decode_wav_mono_f32_to_rate,
     extract_log_mel_spectrogram,
 };
+pub use glimmer_vit::{
+    GLIMMER_DEFAULT_MAX_IMAGE_TOKENS, GLIMMER_MERGE_SIZE, GLIMMER_PATCH_SIZE, GLIMMER_TEMPORAL_PATCH,
+    GlimmerGrid, GlimmerVisionConfig, plan_glimmer_grid,
+};
+pub use glimmer_vit_gpu::{GlimmerVisionTower, GlimmerVisionWork};
 pub use inkling2_vit::{
     INKLING2_CONTENT_IMAGE_TOKEN_ID, INKLING2_CONTENT_TEXT_TOKEN_ID, INKLING2_IMAGE_TOKEN_ID,
     INKLING2_MAX_IMAGE_TOKENS, INKLING2_MERGE_SIZE, INKLING2_PATCH_SIZE, INKLING2_TILE_SIZE,

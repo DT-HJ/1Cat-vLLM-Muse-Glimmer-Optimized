@@ -27,6 +27,8 @@ impl ModelRunner for MuseGlimmerRank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.vision
+            .stage_prefill(input.is_pure_decode, &input.vision_inputs)?;
         self.step_io.validate_step(input)?;
         self.step_io.upload_step(input, |s| s, stream)
     }
@@ -118,6 +120,11 @@ impl ModelRunner for MuseGlimmerRank {
     #[inline]
     fn lm_head_is_sharded(&self) -> bool {
         self.lm_head.is_sharded()
+    }
+
+    #[inline]
+    fn has_vision_tower(&self) -> bool {
+        self.vision.has_vision()
     }
 
     fn greedy_argmax_prepared(

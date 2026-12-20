@@ -4,6 +4,7 @@
 mod audit_ptx;
 mod bench;
 mod logit_dump;
+mod vision_test;
 mod bench_report;
 mod cache_cmd;
 mod cli_args;
@@ -231,6 +232,12 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Commands::GlimmerVisionTest {
+            dir,
+            image,
+            out,
+            device,
+        } => vision_test::run(&dir, &image, &out, device),
         Commands::Bench {
             pack_dir,
             cache_dir,

@@ -32,6 +32,7 @@ use crate::blocks::dflash2::DFlash2Shared;
 use crate::blocks::{LayerCancelPacer, StepCancelContext, require_comm};
 
 use super::types::{MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs};
+use super::vision::GlimmerVisionState;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn forward_backbone(
@@ -41,6 +42,7 @@ pub(super) fn forward_backbone(
     sc: &MuseGlimmerScratch,
     df_shared: Option<&DFlash2Shared>,
     df_aux_taps: Option<&[DeviceBuffer]>,
+    vision: Option<&mut GlimmerVisionState>,
     num_seqs: i32,
     num_tokens: i32,
     max_q_len: i32,
@@ -90,6 +92,10 @@ pub(super) fn forward_backbone(
         false,
         stream,
     )?;
+    // Image rows replace the (embed-normed) text embeddings before layer 0.
+    if let Some(v) = vision {
+        v.encode_and_scatter_if_pending(sess, DeviceMutPtr::from_buf(&sc.d_residual), num_tokens, stream)?;
+    }
     rms_norm_inplace_or_copy(
         DevicePtr::from_buf(&sc.d_residual),
         sh.layers[0].input_layernorm.as_ptr(),

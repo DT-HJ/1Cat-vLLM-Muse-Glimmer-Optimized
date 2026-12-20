@@ -14,6 +14,7 @@
 #include "../common/sm70_common.cuh"
 
 #include <cfloat>
+#include "vision_sdpa_d96_hmma.cuh"
 
 namespace {
 
@@ -947,6 +948,12 @@ extern "C" OnecatStatus onecat_vision_varlen_sdpa_fp16(
   auto* oh = static_cast<half*>(desc->output);
 
   if (aligned16) {
+    if (head_dim == 96) {
+      // Muse-Glimmer vision tower (16 x 96): tensor-core flash kernel, ~50x the generic one.
+      const cudaError_t e = launch_vision_sdpa_d96_hmma(qh, kh, vh, desc->cu_seqlens, oh, total_tokens,
+                                                        num_images, num_heads, scale, cu);
+      return onecat::detail::check_cuda(e, "vision_sdpa_d96_hmma");
+    }
     if (head_dim == 64) {
       vision_varlen_sdpa_fast_kernel<64><<<grid, 256, 0, cu>>>(
           qh, kh, vh, desc->cu_seqlens, oh, total_tokens, num_images, num_heads,

@@ -528,6 +528,46 @@ impl VisionModelMetadata {
                     .and_then(Value::as_i64)
                     .map(|v| v as i32)
             };
+            if meta.arch == VisionArch::MuseGlimmer {
+                // Muse-Glimmer: patch 14, temporal 2 (duplicated for stills), merge 2, <= 4096 merged
+                // tokens per image (processor_config.json). Start/end markers are tokenizer added tokens.
+                meta.patch_size = vc
+                    .and_then(|v| v.get("patch_size"))
+                    .and_then(Value::as_u64)
+                    .filter(|&p| p > 0)
+                    .map_or(14, |p| p as usize);
+                meta.merge_size = vc
+                    .and_then(|v| v.get("merge_size"))
+                    .and_then(Value::as_u64)
+                    .filter(|&m| m > 0)
+                    .map_or(2, |m| m as usize);
+                meta.temporal_patch_size = vc
+                    .and_then(|v| v.get("patch_temporal"))
+                    .and_then(Value::as_u64)
+                    .filter(|&t| t > 0)
+                    .map_or(2, |t| t as usize);
+                meta.image_token_id = tok_id("image_token_id").unwrap_or(200_092);
+                meta.max_image_tokens = read_json_either(model_dir, pack_dir, "processor_config.json")
+                    .and_then(|p| p.get("image_processor")?.get("max_image_tokens")?.as_u64())
+                    .filter(|&t| t > 0)
+                    .map_or(4096, |t| t as usize);
+                let added = |content: &str| -> Option<i32> {
+                    let tk = read_json_either(model_dir, pack_dir, "tokenizer.json")?;
+                    tk.get("added_tokens")?
+                        .as_array()?
+                        .iter()
+                        .find(|t| t.get("content").and_then(Value::as_str) == Some(content))?
+                        .get("id")?
+                        .as_i64()
+                        .map(|v| v as i32)
+                };
+                meta.vision_start_token_id = added("<|image_start|>").unwrap_or(-1);
+                meta.vision_end_token_id = added("<|image_end|>").unwrap_or(-1);
+                let cell = meta.patch_size * meta.merge_size;
+                meta.min_pixels = cell * cell;
+                meta.max_pixels = meta.max_image_tokens.saturating_mul(cell * cell);
+                return meta;
+            }
             if meta.arch == VisionArch::MistralPixtral {
                 let ve = root.get("vision_encoder").or(vc);
                 meta.patch_size = ve
