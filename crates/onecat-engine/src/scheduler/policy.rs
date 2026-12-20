@@ -284,7 +284,12 @@ impl PhaseBudgetConfig {
                 min_chunks_before_time_yield: 1,
                 opportunistic_yield_chunks: 1,
                 opportunistic_yield_time: Duration::ZERO,
-                pp1_stall_seconds: 0.200,
+                // `ONECAT_PP1_STALL_MS` trades prefill chunk size (throughput) against decode ITL under mixed load.
+                pp1_stall_seconds: std::env::var("ONECAT_PP1_STALL_MS")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|ms| *ms > 0.0)
+                    .map_or(0.200, |ms| ms / 1000.0),
                 pp1_tile_granularity: 256,
             }
         }

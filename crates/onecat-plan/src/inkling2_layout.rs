@@ -48,13 +48,8 @@ impl Inkling2CacheLayout {
             KvCodecKind::Int8PerTokenHead | KvCodecKind::Fp8E4m3 => 2,
             KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => 1,
         };
-        let has_scales = !matches!(codec, KvCodecKind::Fp16);
         let data = (block_size * local_kv_heads * head_dim * bpe_x2) / 2;
-        let scale = if has_scales {
-            block_size * local_kv_heads * 4
-        } else {
-            0
-        };
+        let scale = block_size * local_kv_heads * codec.scale_bytes_per_token_head(head_dim);
         2 * (data + scale)
     }
 
@@ -97,7 +92,41 @@ impl Inkling2CacheLayout {
         max_batch: usize,
         num_prefix_slots: usize,
     ) -> Self {
-        let aux_codec = global_codec;
+        Self::resolve_with_aux(
+            global_main_visits,
+            swa_main_visits,
+            global_mtp_visits,
+            swa_mtp_visits,
+            global_codec,
+            global_codec,
+            block_size,
+            local_kv_heads,
+            head_dim,
+            max_swa_window,
+            max_chunk,
+            max_batch,
+            num_prefix_slots,
+        )
+    }
+
+    /// Like [`Self::resolve`] but lets the SWA ring / auxiliary visits use a different codec
+    /// than the global pool (e.g. NVFP4 global layers with FP16 sliding-window rings).
+    #[allow(clippy::too_many_arguments)]
+    pub const fn resolve_with_aux(
+        global_main_visits: usize,
+        swa_main_visits: usize,
+        global_mtp_visits: usize,
+        swa_mtp_visits: usize,
+        global_codec: KvCodecKind,
+        aux_codec: KvCodecKind,
+        block_size: usize,
+        local_kv_heads: usize,
+        head_dim: usize,
+        max_swa_window: usize,
+        max_chunk: usize,
+        max_batch: usize,
+        num_prefix_slots: usize,
+    ) -> Self {
         let num_active_rings = max_batch + 2;
         let ring_blocks = Self::compute_ring_blocks(max_swa_window, max_chunk, block_size);
         let tail_blocks = Self::compute_tail_blocks(max_swa_window, block_size);

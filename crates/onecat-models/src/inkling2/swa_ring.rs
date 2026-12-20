@@ -15,6 +15,10 @@ use crate::{MtpRoundInput, StepInput};
 /// Computes the exact `(start_blk, count)` logical block range covering every live token in
 pub(crate) use super::swa_ring_ops::{copy_kv_blocks_d2d, live_tail_block_range, ring_tail_runs};
 
+/// Extra per-run copy hook `(ring_phys_block, snapshot_block, len)` for KV that shares the ring's
+/// block ids (e.g. the DFlash-2 drafter's sliding-window KV).
+pub(crate) type RingCopyFn<'a> = dyn FnMut(usize, usize, usize) -> Result<()> + 'a;
+
 pub(crate) struct SwaRingManager {
     pub(crate) arena: PagedKvArena,
     prefix_arena: Option<PagedKvArena>,
@@ -544,6 +548,7 @@ impl SwaRingManager {
         &mut self,
         copies: &[(i32, i32)],
         defer_dspark: bool,
+        mut extra: Option<&mut RingCopyFn<'_>>,
         stream: OnecatStream,
     ) -> Result<()> {
         if self.prefix_arena.is_none() {
@@ -589,6 +594,9 @@ impl SwaRingManager {
                         len,
                         stream,
                     )?;
+                    if let Some(f) = extra.as_deref_mut() {
+                        f(ring_phys, dst_base + snap_off, len)?;
+                    }
                 }
             }
             if defer_dspark {
@@ -675,6 +683,7 @@ impl SwaRingManager {
         &mut self,
         copies: &[(i32, i32)],
         dspark_arenas: Option<(&PagedKvArena, &PagedKvArena)>,
+        mut extra: Option<&mut RingCopyFn<'_>>,
         stream: OnecatStream,
     ) -> Result<()> {
         if self.prefix_arena.is_none() {
@@ -722,6 +731,9 @@ impl SwaRingManager {
                         len,
                         stream,
                     )?;
+                    if let Some(f) = extra.as_deref_mut() {
+                        f(ring_phys, src_base + snap_off, len)?;
+                    }
                 }
             }
             if let Some((dspark_prefix, dspark_dst)) = dspark_arenas {

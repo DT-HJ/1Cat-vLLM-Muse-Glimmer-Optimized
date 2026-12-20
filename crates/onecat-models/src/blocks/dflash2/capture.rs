@@ -67,6 +67,34 @@ impl DFlash2Shared {
         Ok(true)
     }
 
+    /// Row-range variant of [`Self::capture_target_hidden_into`] (non-SP): copies rows
+    /// `[row0, row0 + rows)` of `d_residual` into the same rows of the layer's tap buffer.
+    #[inline]
+    pub fn capture_target_hidden_rows(
+        &self,
+        layer_idx: usize,
+        d_residual: &DeviceBuffer,
+        d_aux_taps: &[DeviceBuffer],
+        row0: usize,
+        rows: usize,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let Some(&slot_i8) = self.tap_slot_for_layer.get(layer_idx) else {
+            return Ok(false);
+        };
+        if slot_i8 < 0 || rows == 0 {
+            return Ok(false);
+        }
+        let h = self.hidden_size as usize;
+        ops_mem::memcpy_d2d_async(
+            DeviceMutPtr::from_buf_offset(&d_aux_taps[slot_i8 as usize], row0 * h * 2),
+            DevicePtr::from_buf_offset(d_residual, row0 * h * 2),
+            rows * h * 2,
+            stream,
+        )?;
+        Ok(true)
+    }
+
     /// Captures a contiguous `[num_tokens, hidden_size]` FP16 target hidden buffer into caller-owned
     /// `d_aux_taps` after decoder layer `layer_idx` finishes.
     #[inline]

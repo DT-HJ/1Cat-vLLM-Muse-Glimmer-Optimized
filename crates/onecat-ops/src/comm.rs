@@ -193,6 +193,29 @@ pub fn all_reduce(
     Ok(())
 }
 
+/// Copy-engine all-reduce (FP16 TP2); falls back to [`all_reduce`] semantics elsewhere.
+#[inline]
+pub fn all_reduce_dma(
+    comm: &Comm,
+    send_buf: DevicePtr,
+    recv_buf: DeviceMutPtr,
+    count: usize,
+    dtype: OnecatDtype,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_all_reduce_dma(
+            comm.raw(),
+            send_buf.as_ptr(),
+            recv_buf.as_mut_ptr(),
+            count,
+            dtype,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn broadcast(
     comm: &Comm,

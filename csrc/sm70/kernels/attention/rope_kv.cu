@@ -174,6 +174,52 @@ __global__ __launch_bounds__(256, 2) void rope_init_fp64_cache_kernel(
   }
 }
 
+// NVFP4 KV (e2m1 values, FP8-E4M3 block scale per 16 along head_dim, unit
+// global scale). Round-to-nearest-even on the e2m1 grid {0, .5, 1, 1.5, 2, 3,
+// 4, 6}; ties pick the even code.
+__device__ __forceinline__ uint8_t fp32_to_e2m1_rtne(float x) {
+  const float a = fabsf(x);
+  uint8_t c = (a <= 0.25f)   ? 0
+              : (a < 0.75f)  ? 1
+              : (a <= 1.25f) ? 2
+              : (a < 1.75f)  ? 3
+              : (a <= 2.5f)  ? 4
+              : (a < 3.5f)   ? 5
+              : (a <= 5.0f)  ? 6
+                             : 7;
+  return static_cast<uint8_t>(c | ((x < 0.0f && c != 0) ? 8u : 0u));
+}
+
+__device__ __forceinline__ float e4m3fn_scale_to_f32(uint8_t b) {
+  const uint32_t e = (b >> 3) & 0xFu;
+  const uint32_t m = b & 0x7u;
+  return (e == 0u) ? static_cast<float>(m) * (1.0f / 512.0f)
+                   : (1.0f + static_cast<float>(m) * 0.125f) *
+                         exp2f(static_cast<float>(static_cast<int>(e) - 7));
+}
+
+// Quantizes `head_dim` floats from `src` into packed e2m1 nibbles + one E4M3
+// scale per 16.
+__device__ __forceinline__ void quantize_nvfp4_head(
+    const float* __restrict__ src, uint8_t* __restrict__ dst,
+    uint8_t* __restrict__ scales, int32_t blk) {
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    amax = fmaxf(amax, fabsf(src[blk * 16 + i]));
+  }
+  const uint8_t sb = fp32_to_fp8_e4m3fn(amax * (1.0f / 6.0f));
+  const float sdec = e4m3fn_scale_to_f32(sb);
+  const float inv = (sdec > 0.0f) ? 1.0f / sdec : 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const uint8_t lo = fp32_to_e2m1_rtne(src[blk * 16 + 2 * i] * inv);
+    const uint8_t hi = fp32_to_e2m1_rtne(src[blk * 16 + 2 * i + 1] * inv);
+    dst[blk * 8 + i] = static_cast<uint8_t>(lo | (hi << 4));
+  }
+  scales[blk] = sb;
+}
+
 // ============================================================================
 // Kernel 2: Fused QK-RMSNorm + Partial/Full RoPE + Paged KV Write
 // (FP16/INT8/FP8)
@@ -274,6 +320,23 @@ __device__ __forceinline__ void write_kv_slot_from_smem(
     if (tid == 0) {
       v_scales[slot_head_idx] = v_scale;
     }
+  } else if constexpr (kCodec == ONECAT_KV_NVFP4_PLANAR) {
+    const int32_t nblk = head_dim >> 4;
+    auto* k_dst = static_cast<uint8_t*>(k_cache) + (kv_base >> 1);
+    auto* v_dst = static_cast<uint8_t*>(v_cache) + (kv_base >> 1);
+    auto* k_sc = reinterpret_cast<uint8_t*>(k_scales) + slot_head_idx * nblk;
+    auto* v_sc = reinterpret_cast<uint8_t*>(v_scales) + slot_head_idx * nblk;
+    for (int32_t b = tid; b < nblk; b += kBlockThreads) {
+      quantize_nvfp4_head(s_buf, k_dst, k_sc, b);
+    }
+    __syncthreads();
+    for (int32_t d = tid; d < head_dim; d += kBlockThreads) {
+      s_buf[d] = __half2float(v_src[d]);
+    }
+    __syncthreads();
+    for (int32_t b = tid; b < nblk; b += kBlockThreads) {
+      quantize_nvfp4_head(s_buf, v_dst, v_sc, b);
+    }
   } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
     const int32_t num_g = head_dim >> 3;
     auto write_tq4_vec = [&](void* dst_base, float* sc_dst) {
@@ -296,8 +359,8 @@ __device__ __forceinline__ void write_kv_slot_from_smem(
                    x6 * x6 + x7 * x7;
       }
       norm_sq = block_reduce_sum<kWarps>(norm_sq, s_warp);
-      const float inv_rms = rsqrtf(
-          fmaxf(norm_sq / static_cast<float>(head_dim), 1e-12f));
+      const float inv_rms =
+          rsqrtf(fmaxf(norm_sq / static_cast<float>(head_dim), 1e-12f));
       float q_norm_sq = 0.0f;
       auto* dst32 = static_cast<uint32_t*>(dst_base) + (kv_base >> 3);
       for (int32_t g = tid; g < num_g; g += kBlockThreads) {
@@ -314,10 +377,9 @@ __device__ __forceinline__ void write_kv_slot_from_smem(
       }
       q_norm_sq = block_reduce_sum<kWarps>(q_norm_sq, s_warp);
       if (tid == 0) {
-        sc_dst[slot_head_idx] =
-            (norm_sq > 1e-12f)
-                ? sqrtf(norm_sq / fmaxf(q_norm_sq, 1e-12f))
-                : 0.0f;
+        sc_dst[slot_head_idx] = (norm_sq > 1e-12f)
+                                    ? sqrtf(norm_sq / fmaxf(q_norm_sq, 1e-12f))
+                                    : 0.0f;
       }
     };
     write_tq4_vec(k_cache, k_scales);
@@ -474,11 +536,10 @@ __launch_bounds__(kBlockThreads, 2) void qk_norm_mrope_kv_write_kernel(
       (qkv_stride > 0) ? static_cast<int64_t>(qkv_stride)
                        : static_cast<int64_t>(num_kv_heads) * head_dim;
 
-  __half* target =
-      is_q ? (q + static_cast<int64_t>(tok) * q_row_stride +
-              static_cast<int64_t>(head_idx) * head_dim)
-           : (k + static_cast<int64_t>(tok) * kv_row_stride +
-              static_cast<int64_t>(head_idx) * head_dim);
+  __half* target = is_q ? (q + static_cast<int64_t>(tok) * q_row_stride +
+                           static_cast<int64_t>(head_idx) * head_dim)
+                        : (k + static_cast<int64_t>(tok) * kv_row_stride +
+                           static_cast<int64_t>(head_idx) * head_dim);
   const __half* norm_w = is_q ? q_norm_w : k_norm_w;
 
   // 1. Load head vector to shared memory in FP32 and accumulate sum-of-squares.
@@ -538,8 +599,8 @@ __launch_bounds__(kBlockThreads, 2) void qk_norm_mrope_kv_write_kernel(
         c = cos_sin_cache[row_off + i];
         s = cos_sin_cache[row_off + half_rot + i];
       } else {
-        const double inv_freq = exp_fp64_no_spill(
-            neg_log_theta_over_dim * static_cast<double>(2 * i));
+        const double inv_freq = exp_fp64_no_spill(neg_log_theta_over_dim *
+                                                  static_cast<double>(2 * i));
         const double angle = static_cast<double>(pos) * inv_freq;
         double sd = 0.0;
         double cd = 1.0;
@@ -653,7 +714,8 @@ OnecatStatus launch_qk_norm_mrope_kv(const OnecatQkNormMropeKvDesc* desc,
 // ============================================================================
 
 template <OnecatKvCodec kCodec, int kHeadDim>
-__global__ __launch_bounds__(32, 16) void qk_norm_rope_kv_write_warp_fast_kernel(
+__global__
+__launch_bounds__(32, 16) void qk_norm_rope_kv_write_warp_fast_kernel(
     __half* __restrict__ q, __half* __restrict__ k,
     const __half* __restrict__ v, const __half* __restrict__ q_norm_w,
     const __half* __restrict__ k_norm_w,
@@ -735,8 +797,8 @@ __global__ __launch_bounds__(32, 16) void qk_norm_rope_kv_write_warp_fast_kernel
         float ss = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3 + r4 * r4 + r5 * r5 +
                    r6 * r6 + r7 * r7;
         const float norm_sq = warp_reduce_sum(ss);
-        const float inv_rms =
-            rsqrtf(fmaxf(norm_sq * (1.0f / static_cast<float>(kHeadDim)), 1e-12f));
+        const float inv_rms = rsqrtf(
+            fmaxf(norm_sq * (1.0f / static_cast<float>(kHeadDim)), 1e-12f));
         const float rs[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
         uint32_t packed = 0u;
         float q_ss = 0.0f;
@@ -751,9 +813,8 @@ __global__ __launch_bounds__(32, 16) void qk_norm_rope_kv_write_warp_fast_kernel
         static_cast<uint32_t*>(cache)[(kv_base >> 3) + lane] = packed;
         if (lane == 0) {
           scales[slot_head_idx] =
-              (norm_sq > 1e-12f)
-                  ? sqrtf(norm_sq / fmaxf(q_norm_sq, 1e-12f))
-                  : 0.0f;
+              (norm_sq > 1e-12f) ? sqrtf(norm_sq / fmaxf(q_norm_sq, 1e-12f))
+                                 : 0.0f;
         }
       }
     } else {
@@ -976,6 +1037,9 @@ template <OnecatKvCodec kCodec, int kHeadDim>
 bool can_use_warp_fast_qk_norm_rope_kv(const OnecatQkNormRopeKvDesc* desc,
                                        bool do_kv_write) {
   constexpr int kElems = kHeadDim / 32;
+  if constexpr (kCodec == ONECAT_KV_NVFP4_PLANAR) {
+    return false;  // NVFP4 writes use the generic block kernel.
+  }
   if constexpr (kCodec == ONECAT_KV_TQ4_NC && kElems != 8) {
     return false;
   }
@@ -1024,9 +1088,8 @@ OnecatStatus launch_qk_norm_rope_kv(const OnecatQkNormRopeKvDesc* desc,
        desc->v != nullptr);
   if (desc->head_dim == 256 &&
       can_use_warp_fast_qk_norm_rope_kv<kCodec, 256>(desc, do_kv_write)) {
-    const int32_t total_warps =
-        desc->num_q_heads + desc->num_kv_heads +
-        (do_kv_write ? desc->num_kv_heads : 0);
+    const int32_t total_warps = desc->num_q_heads + desc->num_kv_heads +
+                                (do_kv_write ? desc->num_kv_heads : 0);
     const dim3 fast_grid(static_cast<unsigned int>(desc->num_tokens),
                          static_cast<unsigned int>(total_warps));
     qk_norm_rope_kv_write_warp_fast_kernel<kCodec, 256>
@@ -1046,9 +1109,8 @@ OnecatStatus launch_qk_norm_rope_kv(const OnecatQkNormRopeKvDesc* desc,
   }
   if (desc->head_dim == 128 &&
       can_use_warp_fast_qk_norm_rope_kv<kCodec, 128>(desc, do_kv_write)) {
-    const int32_t total_warps =
-        desc->num_q_heads + desc->num_kv_heads +
-        (do_kv_write ? desc->num_kv_heads : 0);
+    const int32_t total_warps = desc->num_q_heads + desc->num_kv_heads +
+                                (do_kv_write ? desc->num_kv_heads : 0);
     const dim3 fast_grid(static_cast<unsigned int>(desc->num_tokens),
                          static_cast<unsigned int>(total_warps));
     qk_norm_rope_kv_write_warp_fast_kernel<kCodec, 128>
@@ -1235,6 +1297,8 @@ OnecatStatus onecat_qk_norm_rope_kv_write(const OnecatQkNormRopeKvDesc* desc,
       return launch_qk_norm_rope_kv<ONECAT_KV_FP8_E4M3>(desc, cu_stream);
     case ONECAT_KV_TQ4_NC:
       return launch_qk_norm_rope_kv<ONECAT_KV_TQ4_NC>(desc, cu_stream);
+    case ONECAT_KV_NVFP4_PLANAR:
+      return launch_qk_norm_rope_kv<ONECAT_KV_NVFP4_PLANAR>(desc, cu_stream);
     default:
       onecat::detail::set_last_error(
           "onecat_qk_norm_rope_kv_write: unsupported kv_codec");
@@ -1260,11 +1324,13 @@ OnecatStatus onecat_attn_qk_norm_mrope_kv_write(
     return ONECAT_OK;
   }
   if (desc->num_q_heads > 0 && desc->q == nullptr) {
-    onecat::detail::set_last_error("onecat_attn_qk_norm_mrope_kv_write: null q");
+    onecat::detail::set_last_error(
+        "onecat_attn_qk_norm_mrope_kv_write: null q");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->num_kv_heads > 0 && desc->k == nullptr) {
-    onecat::detail::set_last_error("onecat_attn_qk_norm_mrope_kv_write: null k");
+    onecat::detail::set_last_error(
+        "onecat_attn_qk_norm_mrope_kv_write: null k");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->rotary_dim > 0) {

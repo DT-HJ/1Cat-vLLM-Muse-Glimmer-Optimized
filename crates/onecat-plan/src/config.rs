@@ -43,6 +43,16 @@ impl KvCodecKind {
         )
     }
 
+    /// Scale bytes stored per (token, KV head): one FP32 for INT8/FP8/TQ4, one FP8-E4M3 per
+    /// 16-element block along `head_dim` for NVFP4, none for FP16.
+    pub const fn scale_bytes_per_token_head(self, head_dim: usize) -> usize {
+        match self {
+            Self::Fp16 => 0,
+            Self::Int8PerTokenHead | Self::Fp8E4m3 | Self::Tq4Nc => 4,
+            Self::Nvfp4Planar => head_dim / 16,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Fp16 => "fp16",

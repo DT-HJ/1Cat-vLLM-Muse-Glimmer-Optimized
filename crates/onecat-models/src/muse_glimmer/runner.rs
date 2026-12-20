@@ -204,14 +204,24 @@ impl ModelRunner for MuseGlimmerRank {
     fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
         if let Some(swa) = self.swa_ring.as_mut() {
             swa.validate_prefix_restores(copies)?;
-            swa.restore_prefix_tails(copies, None, stream)?;
+            if let Some(df) = self.dflash2.as_ref().filter(|d| d.prefix_blocks > 0) {
+                let mut f = |ring: usize, snap: usize, len: usize| df.copy_ring_blocks(false, ring, snap, len, stream);
+                swa.restore_prefix_tails(copies, None, Some(&mut f), stream)?;
+            } else {
+                swa.restore_prefix_tails(copies, None, None, stream)?;
+            }
         }
         Ok(())
     }
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
         if let Some(swa) = self.swa_ring.as_mut() {
-            swa.save_prefix_tails(copies, false, stream)?;
+            if let Some(df) = self.dflash2.as_ref().filter(|d| d.prefix_blocks > 0) {
+                let mut f = |ring: usize, snap: usize, len: usize| df.copy_ring_blocks(true, ring, snap, len, stream);
+                swa.save_prefix_tails(copies, false, Some(&mut f), stream)?;
+            } else {
+                swa.save_prefix_tails(copies, false, None, stream)?;
+            }
         }
         Ok(())
     }

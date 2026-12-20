@@ -74,6 +74,10 @@ pub(super) struct MuseGlimmerShared {
     pub(super) d_ones_h: DeviceBuffer,
     pub(super) d_ones_d: DeviceBuffer,
     pub(super) kv_arena: PagedKvArena,
+    /// FP16 K/V expansion pool for NVFP4 global layers (same block indexing as `kv_arena`).
+    pub(super) kv_stage: Option<(DeviceBuffer, DeviceBuffer)>,
+    /// Prefill comm/compute overlap (two micro-batches); `None` = monolithic layers.
+    pub(super) ov_meta: Option<super::layers_overlap::OverlapMeta>,
     /// Per-layer location of the KV storage: global paged pool or the SWA ring arena.
     pub(super) kv_loc: Vec<KvLoc>,
     pub(super) graph_max_kv_len: i32,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — Internal shared NVLink P2P structs, PTX helpers & launchers (SM70).
-// SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
+// 1Cat-vLLM 2.0.0 — Internal shared NVLink P2P structs, PTX helpers & launchers
+// (SM70). SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs,
+// 100% AOT sm_70.
 #pragma once
 
 #include "comm/comm_internal.hpp"
@@ -23,10 +24,12 @@ namespace onecat::comm {
 // kernel launch using an in-kernel chunk loop over 16 MiB double-buffered slots
 // (zero host loop!).
 inline constexpr size_t kOneShotMaxElems = 131072;
-inline constexpr size_t kStageSlotBytes = 16u * 1024u * 1024u;  // 16 MiB per slot
-// Zero-barrier 1-stage sentinel-push capacity for fused decode/verify AR+RMSNorm
-// (256 * 5120 = 512 * 2560 = 1,310,720 FP16 elems = 2.5 MiB per peer channel;
-// covers Qwen3.8-27B M<=256 and Qwen4/Flash-Next M<=512 with ~20 MiB/GPU total).
+inline constexpr size_t kStageSlotBytes =
+    16u * 1024u * 1024u;  // 16 MiB per slot
+// Zero-barrier 1-stage sentinel-push capacity for fused decode/verify
+// AR+RMSNorm (256 * 5120 = 512 * 2560 = 1,310,720 FP16 elems = 2.5 MiB per peer
+// channel; covers Qwen3.8-27B M<=256 and Qwen4/Flash-Next M<=512 with ~20
+// MiB/GPU total).
 inline constexpr size_t kPushMaxElems = 1310720;
 inline constexpr uint16_t kPushSentinel = 0x7F7Fu;
 inline constexpr uint16_t kPushEscape = 0x7E00u;
@@ -154,6 +157,16 @@ struct P2PGroup {
   cudaEvent_t fallback_done_ev[2][kMaxP2PRanks] = {};
   CpuBarrier fallback_barrier;
 
+  // Copy-engine RS+AG all-reduce (TP2 prefill, see dma_allreduce.cu); lazily
+  // allocated.
+  void* dma_in[2][kMaxP2PRanks] = {};
+  void* dma_out[2][kMaxP2PRanks] = {};
+  cudaEvent_t dma_rs_ev[2][kMaxP2PRanks] = {};
+  cudaEvent_t dma_ag_ev[2][kMaxP2PRanks] = {};
+  CpuBarrier dma_barrier;
+  uint64_t dma_seq[kMaxP2PRanks] = {};
+  bool dma_ready[kMaxP2PRanks] = {};
+
   // Broadcast coordination (parallel P2P cudaMemcpyPeerAsync over NVLink).
   CpuBarrier bcast_barrier;
   void* bcast_root_buf = nullptr;
@@ -242,14 +255,15 @@ struct P2PGroup {
 // ---- SM70 PTX system-scope atomic/cache-bypass helpers (zero lmem) ----
 
 static __device__ __forceinline__ void st_release_sys_u32(uint32_t* ptr,
-                                                   uint32_t val) {
+                                                          uint32_t val) {
   asm volatile("st.release.sys.global.u32 [%0], %1;"
                :
                : "l"(ptr), "r"(val)
                : "memory");
 }
 
-static __device__ __forceinline__ uint32_t ld_acquire_sys_u32(const uint32_t* ptr) {
+static __device__ __forceinline__ uint32_t
+ld_acquire_sys_u32(const uint32_t* ptr) {
   uint32_t val;
   asm volatile("ld.acquire.sys.global.u32 %0, [%1];"
                : "=r"(val)
@@ -266,13 +280,15 @@ static __device__ __forceinline__ uint4 ld_global_cv_v4_u32(const uint4* ptr) {
   return v;
 }
 
-static __device__ __forceinline__ uint32_t ld_global_cv_u32(const uint32_t* ptr) {
+static __device__ __forceinline__ uint32_t
+ld_global_cv_u32(const uint32_t* ptr) {
   uint32_t v;
   asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
   return v;
 }
 
-static __device__ __forceinline__ uint16_t ld_global_cv_u16(const uint16_t* ptr) {
+static __device__ __forceinline__ uint16_t
+ld_global_cv_u16(const uint16_t* ptr) {
   uint16_t v;
   asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
   return v;
@@ -406,10 +422,11 @@ static __device__ __forceinline__ __half u16_to_half(uint16_t u) {
   return h;
 }
 
-static __device__ __forceinline__ void unpack_u4_to_f8(uint4 v, float& a0, float& a1,
-                                                float& a2, float& a3, float& a4,
-                                                float& a5, float& a6,
-                                                float& a7) {
+static __device__ __forceinline__ void unpack_u4_to_f8(uint4 v, float& a0,
+                                                       float& a1, float& a2,
+                                                       float& a3, float& a4,
+                                                       float& a5, float& a6,
+                                                       float& a7) {
   const float2 f0 = __half22float2(u32_to_half2(v.x));
   const float2 f1 = __half22float2(u32_to_half2(v.y));
   const float2 f2 = __half22float2(u32_to_half2(v.z));
@@ -424,9 +441,11 @@ static __device__ __forceinline__ void unpack_u4_to_f8(uint4 v, float& a0, float
   a7 = f3.y;
 }
 
-static __device__ __forceinline__ void add_u4_to_f8(uint4 v, float& a0, float& a1,
-                                             float& a2, float& a3, float& a4,
-                                             float& a5, float& a6, float& a7) {
+static __device__ __forceinline__ void add_u4_to_f8(uint4 v, float& a0,
+                                                    float& a1, float& a2,
+                                                    float& a3, float& a4,
+                                                    float& a5, float& a6,
+                                                    float& a7) {
   const float2 f0 = __half22float2(u32_to_half2(v.x));
   const float2 f1 = __half22float2(u32_to_half2(v.y));
   const float2 f2 = __half22float2(u32_to_half2(v.z));
@@ -441,9 +460,10 @@ static __device__ __forceinline__ void add_u4_to_f8(uint4 v, float& a0, float& a
   a7 += f3.y;
 }
 
-static __device__ __forceinline__ uint4 pack_f8_to_u4(float a0, float a1, float a2,
-                                               float a3, float a4, float a5,
-                                               float a6, float a7) {
+static __device__ __forceinline__ uint4 pack_f8_to_u4(float a0, float a1,
+                                                      float a2, float a3,
+                                                      float a4, float a5,
+                                                      float a6, float a7) {
   uint4 out_v;
   out_v.x = half2_to_u32(__float22half2_rn(make_float2(a0, a1)));
   out_v.y = half2_to_u32(__float22half2_rn(make_float2(a2, a3)));
@@ -452,7 +472,8 @@ static __device__ __forceinline__ uint4 pack_f8_to_u4(float a0, float a1, float 
   return out_v;
 }
 
-// ---- 1-RTT Zero-Barrier Sentinel-Push LL AllReduce helpers (shared by L1 AR & L2 mHC) ----
+// ---- 1-RTT Zero-Barrier Sentinel-Push LL AllReduce helpers (shared by L1 AR &
+// L2 mHC) ----
 
 template <bool HALF>
 static __device__ __forceinline__ uint32_t ll_ar_escape(uint32_t w) {
@@ -629,11 +650,9 @@ static __device__ __forceinline__ void p2p_load_reduce_fp16_v4(
 }
 
 template <int WORLD_SIZE>
-static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(void* const* stage_ptrs,
-                                                        size_t idx, int self,
-                                                        int world_size,
-                                                        float& a0, float& a1,
-                                                        float& a2, float& a3) {
+static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(
+    void* const* stage_ptrs, size_t idx, int self, int world_size, float& a0,
+    float& a1, float& a2, float& a3) {
   if constexpr (WORLD_SIZE == 2) {
     const uint4* p0 = reinterpret_cast<const uint4*>(stage_ptrs[self]);
     const uint4* p1 = reinterpret_cast<const uint4*>(stage_ptrs[self ^ 1]);
@@ -723,9 +742,8 @@ static __device__ __forceinline__ void p2p_load_reduce_fp32_v4(void* const* stag
 // and poll LOCAL flags (zero remote NVLink polling traffic, zero 512-thread
 // __threadfence_system()). Requires blockDim.x >= world_size (<= 8).
 template <int WORLD_SIZE>
-static __device__ __forceinline__ void p2p_block_barrier(uint32_t* const* flags_slot,
-                                                  int self, int world_size,
-                                                  uint32_t gen) {
+static __device__ __forceinline__ void p2p_block_barrier(
+    uint32_t* const* flags_slot, int self, int world_size, uint32_t gen) {
   __threadfence_system();
   __syncthreads();
   const int W = (WORLD_SIZE > 0) ? WORLD_SIZE : world_size;
@@ -742,9 +760,8 @@ static __device__ __forceinline__ void p2p_block_barrier(uint32_t* const* flags_
   __syncthreads();
 }
 
-static __device__ __forceinline__ void p2p_commit_counter(uint32_t* gen_ptr,
-                                                   uint32_t* done_counter,
-                                                   uint32_t gen) {
+static __device__ __forceinline__ void p2p_commit_counter(
+    uint32_t* gen_ptr, uint32_t* done_counter, uint32_t gen) {
   if (gridDim.x == 1u) {
     if (threadIdx.x == 0) {
       *gen_ptr = gen;
@@ -762,8 +779,8 @@ static __device__ __forceinline__ void p2p_commit_counter(uint32_t* gen_ptr,
   }
 }
 
-static __device__ __forceinline__ void p2p_commit_generation(const P2PDevTable* tbl,
-                                                      uint32_t gen) {
+static __device__ __forceinline__ void p2p_commit_generation(
+    const P2PDevTable* tbl, uint32_t gen) {
   p2p_commit_counter(tbl->local_gen, tbl->done_counter, gen);
 }
 
@@ -813,8 +830,8 @@ static __device__ __forceinline__ float sum_sq_u4(uint4 h) {
 }
 
 static __device__ __forceinline__ uint4 norm_scale_u4(uint4 x_u4, uint4 w_u4,
-                                               float inv_rms,
-                                               float weight_bias) {
+                                                      float inv_rms,
+                                                      float weight_bias) {
   const float2 x0 = __half22float2(u32_to_half2(x_u4.x));
   const float2 x1 = __half22float2(u32_to_half2(x_u4.y));
   const float2 x2 = __half22float2(u32_to_half2(x_u4.z));
@@ -835,8 +852,9 @@ static __device__ __forceinline__ uint4 norm_scale_u4(uint4 x_u4, uint4 w_u4,
 
 inline int32_t choose_ar_blocks(size_t count, int elems_per_thread_step) {
   // With __launch_bounds__(256, 4) (<=64 regs, 0B SMEM), Volta SM70 guarantees
-  // >=4 resident CTAs/SM -> up to 64 CTAs are simultaneously resident even inside
-  // a 16-SM Restricted Green Context while saturating 80-SM V100 NVLink 2.0!
+  // >=4 resident CTAs/SM -> up to 64 CTAs are simultaneously resident even
+  // inside a 16-SM Restricted Green Context while saturating 80-SM V100
+  // NVLink 2.0!
   constexpr size_t kPartitionSafeMaxBlocks = 64;
   const size_t work = (count + static_cast<size_t>(elems_per_thread_step) - 1) /
                       static_cast<size_t>(elems_per_thread_step);
@@ -902,7 +920,8 @@ static __device__ __forceinline__ void st_cg_v4_noclob(uint4* ptr, uint4 v) {
                : "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
 
-// 1-barrier bit-exact block sum reduction (every warp reduces warp_sums in parallel).
+// 1-barrier bit-exact block sum reduction (every warp reduces warp_sums in
+// parallel).
 static __device__ __forceinline__ float fast_block_reduce_sum(
     float val, float* warp_sums) {
   const int lane = static_cast<int>(threadIdx.x) & 31;

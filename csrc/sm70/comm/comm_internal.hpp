@@ -48,6 +48,10 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t count, OnecatDtype dtype,
                             OnecatStream stream);
 
+OnecatStatus p2p_all_reduce_dma(OnecatComm comm, const void* send_buf,
+                                void* recv_buf, size_t count, OnecatDtype dtype,
+                                OnecatStream stream);
+
 OnecatStatus p2p_broadcast(OnecatComm comm, void* buf, size_t nbytes,
                            int32_t root_rank, OnecatStream stream);
 

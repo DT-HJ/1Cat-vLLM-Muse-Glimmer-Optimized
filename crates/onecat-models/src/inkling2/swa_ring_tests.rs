@@ -192,7 +192,7 @@ fn real_swa_ring_save_cancel_rebind_flush_restore_lifecycle_gpu() -> Result<()> 
     // 1. Bind active slot 1 at unaligned seq_len=40967 (mod 16 == 7), save deferred to prefix slot 8.
     let _r1 = mgr.bind_slot(1)?;
     mgr.slot_seq_len[1] = 40_967;
-    mgr.save_prefix_tails(&[(1, 8)], true, stream)?;
+    mgr.save_prefix_tails(&[(1, 8)], true, None, stream)?;
     // Before flush, prefix slot 8 MUST NOT be restorable.
     assert!(mgr.validate_prefix_restores(&[(8, 2)]).is_err());
 
@@ -203,16 +203,16 @@ fn real_swa_ring_save_cancel_rebind_flush_restore_lifecycle_gpu() -> Result<()> 
     // Stale deferred flush MUST have been rejected, leaving prefix slot 8 unpublished (fail-closed)!
     assert!(mgr.validate_prefix_restores(&[(8, 2)]).is_err());
     assert!(
-        mgr.restore_prefix_tails(&[(8, 2)], Some((&dspark_pfx, &dspark_src)), stream)
+        mgr.restore_prefix_tails(&[(8, 2)], Some((&dspark_pfx, &dspark_src)), None, stream)
             .is_err()
     );
 
     // 3. Happy path: fresh save at unaligned seq_len=40967 -> flush with matching generations -> restore succeeds!
     mgr.slot_seq_len[1] = 40_967;
-    mgr.save_prefix_tails(&[(1, 8)], true, stream)?;
+    mgr.save_prefix_tails(&[(1, 8)], true, None, stream)?;
     mgr.flush_dspark_prefix_saves(&dspark_src, &dspark_pfx, stream)?;
     mgr.validate_prefix_restores(&[(8, 2)])?;
-    mgr.restore_prefix_tails(&[(8, 2)], Some((&dspark_pfx, &dspark_src)), stream)?;
+    mgr.restore_prefix_tails(&[(8, 2)], Some((&dspark_pfx, &dspark_src)), None, stream)?;
     assert_eq!(mgr.slot_seq_len[2], 40_967);
     ops_mem::stream_sync(stream)?;
     Ok(())
@@ -290,7 +290,7 @@ fn commit_mtp_sync_reconciles_partial_acceptance_seq_len_across_wrap_gpu() -> Re
                 "same_slot={same_slot} acc={acc}: expected committed seq_len={expected}"
             );
             // Prefix snapshot saved right after partial acceptance must record `expected`, not `base + k + 1`.
-            mgr.save_prefix_tails(&[(chosen, 12)], false, stream)?;
+            mgr.save_prefix_tails(&[(chosen, 12)], false, None, stream)?;
             assert_eq!(mgr.prefix_seq_len[0], expected);
             mgr.release_slots(&[chosen, old_slot]);
         }

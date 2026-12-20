@@ -415,6 +415,17 @@ pub struct SharedDFlash2Engine {
     pub d_draft_out_ids: DeviceBuffer,
     pub d_verify_out_ids: DeviceBuffer,
 
+    /// Ring-coordinate overrides: when set, the drafter reads/writes its (sliding-window) KV
+    /// through these block-table / slot-mapping buffers instead of the shared global ones.
+    pub ring_bt_ptr: Option<DevicePtr>,
+    pub ring_slot_ptr: Option<DevicePtr>,
+    /// Drafter-side prefix snapshot buffers (same layout as `shared.k_caches`), indexed by
+    /// `prefix_slot * tail_blocks + n`.
+    pub prefix_k: Vec<DeviceBuffer>,
+    pub prefix_v: Vec<DeviceBuffer>,
+    pub prefix_blocks: usize,
+    pub prefix_scale_off: usize,
+
     // Pinned host staging & incremental active-prefix block_table cache
     pub h_ver_block_table: PinnedBuf<i32>,
     pub last_uploaded_bt: Vec<i32>,
@@ -491,6 +502,101 @@ impl SharedDFlash2Engine {
     #[inline]
     pub fn ver_slot_ptr_mut(&self, slot: usize) -> DeviceMutPtr {
         DeviceMutPtr::from_buf_offset(&self.d_ver_meta_slab, slot * self.meta_slot_elems * 4)
+    }
+
+    /// Slot mapping that drafter KV writes use for the verify/sync window.
+    #[inline]
+    pub fn kv_write_slot_ptr(&self) -> DevicePtr {
+        self.ring_slot_ptr.unwrap_or_else(|| self.ver_slot_ptr(2))
+    }
+
+    /// Redirects drafter KV addressing to ring-coordinate buffers owned by the SWA ring manager.
+    pub fn set_ring_override(&mut self, block_table: DevicePtr, slot_mapping: DevicePtr) {
+        self.ring_bt_ptr = Some(block_table);
+        self.ring_slot_ptr = Some(slot_mapping);
+    }
+
+    /// Allocates the drafter prefix-snapshot buffers (`blocks` physical blocks).
+    pub fn alloc_prefix_ring(
+        &mut self,
+        sess: &Session,
+        blocks: usize,
+        stream: onecat_ops::OnecatStream,
+    ) -> Result<()> {
+        let h = &self.shared.host;
+        let (bytes, scale_off, _) = df_kv_buffer_layout(
+            blocks,
+            h.block_size as usize,
+            self.shared.local_kv_heads as usize,
+            self.shared.head_dim as usize,
+            h.kv_codec,
+        );
+        let n = self.shared.k_caches.len();
+        self.prefix_k.clear();
+        self.prefix_v.clear();
+        for _ in 0..n {
+            self.prefix_k.push(sess.alloc_zeroed(bytes, stream)?);
+            self.prefix_v.push(sess.alloc_zeroed(bytes, stream)?);
+        }
+        self.prefix_blocks = blocks;
+        self.prefix_scale_off = scale_off;
+        Ok(())
+    }
+
+    /// Copies `n` blocks between the live ring buffers and the prefix snapshot buffers across all
+    /// drafter layers. `to_prefix`: ring -> prefix, otherwise prefix -> ring.
+    pub fn copy_ring_blocks(
+        &self,
+        to_prefix: bool,
+        ring_blk: usize,
+        prefix_blk: usize,
+        n: usize,
+        stream: onecat_ops::OnecatStream,
+    ) -> Result<()> {
+        use onecat_ops::mem as ops_mem;
+        if n == 0 || self.prefix_k.is_empty() {
+            return Ok(());
+        }
+        let h = &self.shared.host;
+        let heads = self.shared.local_kv_heads as usize;
+        let data_pb = (h.block_size as usize * heads * self.shared.head_dim as usize
+            * h.kv_codec.bytes_per_elem_x2())
+            / 2;
+        let scale_pb = if h.kv_codec.has_scales() {
+            h.block_size as usize * heads * std::mem::size_of::<f32>()
+        } else {
+            0
+        };
+        let ring_scale_off = self.shared.df_scale_off;
+        let pre_scale_off = self.prefix_scale_off;
+        let pairs = [
+            (&self.shared.k_caches, &self.prefix_k),
+            (&self.shared.v_caches, &self.prefix_v),
+        ];
+        for (ring_bufs, pre_bufs) in pairs {
+            for (rb, pb) in ring_bufs.iter().zip(pre_bufs.iter()) {
+                let copy = |src: &DeviceBuffer, so: usize, dst: &DeviceBuffer, d_o: usize, len: usize| {
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_buf_offset(dst, d_o),
+                        DevicePtr::from_buf_offset(src, so),
+                        len,
+                        stream,
+                    )
+                };
+                if to_prefix {
+                    copy(rb, ring_blk * data_pb, pb, prefix_blk * data_pb, n * data_pb)?;
+                    if scale_pb > 0 {
+                        copy(rb, ring_scale_off + ring_blk * scale_pb, pb, pre_scale_off + prefix_blk * scale_pb, n * scale_pb)?;
+                    }
+                } else {
+                    copy(pb, prefix_blk * data_pb, rb, ring_blk * data_pb, n * data_pb)?;
+                    if scale_pb > 0 {
+                        copy(pb, pre_scale_off + prefix_blk * scale_pb, rb, ring_scale_off + ring_blk * scale_pb, n * scale_pb)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[inline]

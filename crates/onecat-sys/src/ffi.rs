@@ -6342,6 +6342,14 @@ unsafe extern "C" {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_all_reduce_dma(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        count: usize,
+        dtype: OnecatDtype,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_broadcast(
         comm: OnecatComm,
         buf: *mut c_void,
@@ -7079,6 +7087,23 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_qk_norm_rope_kv_write(
         desc: *const OnecatQkNormRopeKvDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_kv_nvfp4_dequant(
+        k_cache: *const c_void,
+        v_cache: *const c_void,
+        k_scales: *const c_void,
+        v_scales: *const c_void,
+        block_table: *const i32,
+        seq_lens: *const i32,
+        out_k: *mut c_void,
+        out_v: *mut c_void,
+        num_seqs: i32,
+        max_blocks_per_seq: i32,
+        block_size: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        grid_blocks: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_qk_norm_mrope_kv_write(

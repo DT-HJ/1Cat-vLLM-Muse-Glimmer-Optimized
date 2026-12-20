@@ -176,11 +176,8 @@ impl PagedKvArena {
 
         let data_bytes_per_block =
             (block_size * local_kv_heads * head_dim * kv_codec_kind.bytes_per_elem_x2()) / 2;
-        let scale_bytes_per_block = if kv_codec_kind.has_scales() {
-            block_size * local_kv_heads * std::mem::size_of::<f32>()
-        } else {
-            0
-        };
+        let scale_bytes_per_block =
+            block_size * local_kv_heads * kv_codec_kind.scale_bytes_per_token_head(head_dim);
         let layer_data_bytes = phys_total_blocks * data_bytes_per_block;
         let layer_scale_bytes = phys_total_blocks * scale_bytes_per_block;
 

@@ -20,7 +20,7 @@ use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, DirectPushMailbox, OnecatCommSandwichNormDesc,
-    OnecatDtype, OnecatPagedAttnDesc, OnecatQkNormRopeKvDesc, OnecatRmsNormDesc,
+    OnecatDtype, OnecatKvCodec, OnecatPagedAttnDesc, OnecatQkNormRopeKvDesc, OnecatRmsNormDesc,
     OnecatSplit4WayDesc, OnecatStream, Session,
 };
 
@@ -31,10 +31,12 @@ use crate::blocks::dense_ops::{
 use crate::blocks::dflash2::DFlash2Shared;
 use crate::blocks::{LayerCancelPacer, StepCancelContext, require_comm};
 
+use super::layers_overlap;
 use super::types::{
     KvLoc, MuseGlimmerLayerWeights, MuseGlimmerScratch, MuseGlimmerShared, StepPtrs,
 };
 use crate::blocks::PagedKvArena;
+use onecat_plan::KvCodecKind;
 use super::vision::GlimmerVisionState;
 
 #[allow(clippy::too_many_arguments)]
@@ -112,6 +114,33 @@ pub(super) fn forward_backbone(
     )?;
 
     let num_layers = sh.layers.len();
+    if let (Some(c), Some(meta)) = (comm, sh.ov_meta.as_ref())
+        && num_seqs == 1
+        && num_tokens >= layers_overlap::MIN_OVERLAP_TOKENS
+        && dp.is_none()
+    {
+        let done = layers_overlap::run_layers_overlap(
+            sess,
+            c,
+            sh,
+            sc,
+            meta,
+            ptrs,
+            swa_arena,
+            df_shared.zip(df_aux_taps),
+            num_tokens,
+            max_kv_len,
+            max_blocks_per_seq,
+            ws_ptr,
+            ws_bytes,
+            &mut pacer,
+            stream,
+        )?;
+        if !done {
+            return Ok(false);
+        }
+        return Ok(!pacer.check_before_head(num_layers));
+    }
     let in_k16_range = (9..=40).contains(&num_tokens);
     let mut hidden_k16_valid = false;
     for (i, l) in sh.layers.iter().enumerate() {
@@ -133,74 +162,9 @@ pub(super) fn forward_backbone(
             stream,
         )?;
 
-        // 2b. Weightless QK-Norm + optional RoPE (iRoPE: SWA uses RoPE, global is NoPE) + KV write.
-        let (arena, kv, slot_map, blk_tab) = match sh.kv_loc[i] {
-            KvLoc::Global(g) => (&sh.kv_arena, sh.kv_arena.layer(g), ptrs.slot_mapping, ptrs.block_table),
-            KvLoc::Swa(s) => {
-                let a = swa_arena.ok_or_else(|| anyhow::anyhow!("SWA ring arena missing"))?;
-                (a, a.layer(s), ptrs.swa_slot_mapping, ptrs.swa_block_table)
-            }
-        };
-        ops_attention::qk_norm_rope_kv_write(
-            &OnecatQkNormRopeKvDesc {
-                q: sc.d_q.as_mut_ptr(),
-                k: sc.d_k.as_mut_ptr(),
-                v: sc.d_v.as_ptr(),
-                q_norm_w: sh.d_ones_d.as_ptr(),
-                k_norm_w: sh.d_ones_d.as_ptr(),
-                cos_sin_cache: sh.cos_sin_cache.as_ptr(),
-                positions: ptrs.positions.as_typed_ptr::<i32>(),
-                slot_mapping: slot_map.as_typed_ptr::<i32>(),
-                k_cache: kv.k_cache.as_mut_ptr(),
-                v_cache: kv.v_cache.as_mut_ptr(),
-                k_scales: kv.k_scales_mut_ptr(),
-                v_scales: kv.v_scales_mut_ptr(),
-                num_tokens,
-                num_q_heads: sh.local_q_heads,
-                num_kv_heads: sh.local_kv_heads,
-                head_dim: sh.head_dim,
-                rotary_dim: l.rotary_dim,
-                block_size: arena.block_size,
-                rms_eps: pre_eps,
-                gemma_norm: false,
-                neox_style: true,
-                kv_codec: arena.kv_codec,
-            },
-            stream,
-        )?;
-
-        // 2c. Gated PagedAttention (`sigmoid(gate) * attn_out`) with per-layer sliding window.
-        let pa_desc = OnecatPagedAttnDesc {
-            q: sc.d_q.as_ptr(),
-            k_cache: kv.k_cache.as_ptr(),
-            v_cache: kv.v_cache.as_ptr(),
-            k_scales: kv.k_scales_ptr(),
-            v_scales: kv.v_scales_ptr(),
-            block_table: blk_tab.as_typed_ptr::<i32>(),
-            seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
-            query_start_loc: ptrs.query_start_loc.as_typed_ptr::<i32>(),
-            output: sc.d_attn_out.as_mut_ptr(),
-            workspace: ws_ptr.as_mut_ptr(),
-            workspace_bytes: ws_bytes,
-            num_seqs,
-            num_tokens,
-            max_q_len,
-            max_kv_len,
-            max_blocks_per_seq,
-            num_q_heads: sh.local_q_heads,
-            num_kv_heads: sh.local_kv_heads,
-            head_dim: sh.head_dim,
-            block_size: arena.block_size,
-            sliding_window: l.sliding_window,
-            softmax_scale: sh.softmax_scale,
-            kv_codec: arena.kv_codec,
-            is_causal: true,
-        };
-        ops_attention::paged_attention_gated_fp16(
-            sess,
-            &pa_desc,
-            DevicePtr::from_buf(&sc.d_gate),
-            stream,
+        attention_rows(
+            sh, sc, l, i, ptrs, swa_arena, 0, num_seqs, num_tokens, max_q_len, max_kv_len,
+            max_blocks_per_seq, ws_ptr, ws_bytes, stream, sess,
         )?;
 
         // 2d. `o_proj` (DirectPush when eligible) -> post-attn norm (1e-8) -> res add -> pre-FFN norm.
@@ -305,6 +269,144 @@ pub(super) fn forward_backbone(
         pacer.after_layer(i, stream)?;
     }
     Ok(!pacer.check_before_head(num_layers))
+}
+
+/// Per-layer attention core on token rows `[r0, r0 + num_tokens)`: QK-norm + RoPE + KV write,
+/// optional NVFP4 expansion, gated paged attention. `ptrs` must describe exactly that row range.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attention_rows(
+    sh: &MuseGlimmerShared,
+    sc: &MuseGlimmerScratch,
+    l: &MuseGlimmerLayerWeights,
+    i: usize,
+    ptrs: &StepPtrs,
+    swa_arena: Option<&PagedKvArena>,
+    r0: usize,
+    num_seqs: i32,
+    num_tokens: i32,
+    max_q_len: i32,
+    max_kv_len: i32,
+    max_blocks_per_seq: i32,
+    ws_ptr: DeviceMutPtr,
+    ws_bytes: usize,
+    stream: OnecatStream,
+    sess: &Session,
+) -> Result<()> {
+    let pre_eps = sh.meta.rms_norm_eps;
+    let qb = r0 * (sh.local_q_heads * sh.head_dim) as usize * 2;
+    let kb = r0 * (sh.local_kv_heads * sh.head_dim) as usize * 2;
+    // 2b. Weightless QK-Norm + optional RoPE (iRoPE: SWA uses RoPE, global is NoPE) + KV write.
+    let (arena, kv, slot_map, blk_tab) = match sh.kv_loc[i] {
+        KvLoc::Global(g) => (&sh.kv_arena, sh.kv_arena.layer(g), ptrs.slot_mapping, ptrs.block_table),
+        KvLoc::Swa(s) => {
+            let a = swa_arena.ok_or_else(|| anyhow::anyhow!("SWA ring arena missing"))?;
+            (a, a.layer(s), ptrs.swa_slot_mapping, ptrs.swa_block_table)
+        }
+    };
+    ops_attention::qk_norm_rope_kv_write(
+        &OnecatQkNormRopeKvDesc {
+            q: DeviceMutPtr::from_buf_offset(&sc.d_q, qb).as_mut_ptr(),
+            k: DeviceMutPtr::from_buf_offset(&sc.d_k, kb).as_mut_ptr(),
+            v: DevicePtr::from_buf_offset(&sc.d_v, kb).as_ptr(),
+            q_norm_w: sh.d_ones_d.as_ptr(),
+            k_norm_w: sh.d_ones_d.as_ptr(),
+            cos_sin_cache: sh.cos_sin_cache.as_ptr(),
+            positions: ptrs.positions.as_typed_ptr::<i32>(),
+            slot_mapping: slot_map.as_typed_ptr::<i32>(),
+            k_cache: kv.k_cache.as_mut_ptr(),
+            v_cache: kv.v_cache.as_mut_ptr(),
+            k_scales: kv.k_scales_mut_ptr(),
+            v_scales: kv.v_scales_mut_ptr(),
+            num_tokens,
+            num_q_heads: sh.local_q_heads,
+            num_kv_heads: sh.local_kv_heads,
+            head_dim: sh.head_dim,
+            rotary_dim: l.rotary_dim,
+            block_size: arena.block_size,
+            rms_eps: pre_eps,
+            gemma_norm: false,
+            neox_style: true,
+            kv_codec: arena.kv_codec,
+        },
+        stream,
+    )?;
+
+    // 2c. Gated PagedAttention (`sigmoid(gate) * attn_out`) with per-layer sliding window.
+    // NVFP4 global layers are expanded into the FP16 staging pool first (same block ids).
+    let nvfp4 = arena.kv_codec_kind == KvCodecKind::Nvfp4Planar;
+    let (att_k, att_v, att_ks, att_vs, att_codec) = if nvfp4 {
+        let (stage_k, stage_v) = sh
+            .kv_stage
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("NVFP4 KV staging pool missing"))?;
+        ops_attention::kv_nvfp4_dequant(
+            &ops_attention::KvNvfp4Dequant {
+                k_cache: DevicePtr::from_buf(&kv.k_cache),
+                v_cache: DevicePtr::from_buf(&kv.v_cache),
+                k_scales: DevicePtr::from_raw(kv.k_scales_ptr() as _),
+                v_scales: DevicePtr::from_raw(kv.v_scales_ptr() as _),
+                block_table: blk_tab,
+                seq_lens: ptrs.seq_lens,
+                out_k: DeviceMutPtr::from_buf(stage_k),
+                out_v: DeviceMutPtr::from_buf(stage_v),
+                num_seqs,
+                max_blocks_per_seq,
+                block_size: arena.block_size,
+                num_kv_heads: sh.local_kv_heads,
+                head_dim: sh.head_dim,
+                grid_blocks: (max_kv_len + arena.block_size - 1) / arena.block_size,
+            },
+            stream,
+        )?;
+        (
+            stage_k.as_ptr(),
+            stage_v.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            OnecatKvCodec::ONECAT_KV_FP16,
+        )
+    } else {
+        (
+            kv.k_cache.as_ptr(),
+            kv.v_cache.as_ptr(),
+            kv.k_scales_ptr(),
+            kv.v_scales_ptr(),
+            arena.kv_codec,
+        )
+    };
+    let pa_desc = OnecatPagedAttnDesc {
+        q: DevicePtr::from_buf_offset(&sc.d_q, qb).as_ptr(),
+        k_cache: att_k,
+        v_cache: att_v,
+        k_scales: att_ks,
+        v_scales: att_vs,
+        block_table: blk_tab.as_typed_ptr::<i32>(),
+        seq_lens: ptrs.seq_lens.as_typed_ptr::<i32>(),
+        query_start_loc: ptrs.query_start_loc.as_typed_ptr::<i32>(),
+        output: DeviceMutPtr::from_buf_offset(&sc.d_attn_out, qb).as_mut_ptr(),
+        workspace: ws_ptr.as_mut_ptr(),
+        workspace_bytes: ws_bytes,
+        num_seqs,
+        num_tokens,
+        max_q_len,
+        max_kv_len,
+        max_blocks_per_seq,
+        num_q_heads: sh.local_q_heads,
+        num_kv_heads: sh.local_kv_heads,
+        head_dim: sh.head_dim,
+        block_size: arena.block_size,
+        sliding_window: l.sliding_window,
+        softmax_scale: sh.softmax_scale,
+        kv_codec: att_codec,
+        is_causal: true,
+    };
+    ops_attention::paged_attention_gated_fp16(
+        sess,
+        &pa_desc,
+        DevicePtr::from_buf_offset(&sc.d_gate, qb),
+        stream,
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,7 +712,7 @@ fn ar_sandwich_norm(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn rms_norm_inplace_or_copy(
+pub(super) fn rms_norm_inplace_or_copy(
     input: DevicePtr,
     weight: *const std::ffi::c_void,
     output: DeviceMutPtr,

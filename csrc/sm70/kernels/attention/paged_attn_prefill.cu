@@ -3,6 +3,7 @@
 // (head_dim = 64, 128, 256; FP16 / INT8 / FP8 KV). Zero getenv, lmem == 0.
 
 #include "paged_attn_common.cuh"
+#include "paged_attn_prefill_d128_v2.cuh"
 
 namespace {
 
@@ -442,6 +443,11 @@ OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc, int cur_dev,
                                   cudaStream_t cu_stream) {
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
+      if (desc->head_dim == 128) {
+        return (desc->max_q_len >= 128)
+                   ? launch_paged_prefill_d128_v2<8, 2>(desc, cu_stream)
+                   : launch_paged_prefill_d128_v2<4, 2>(desc, cu_stream);
+      }
       return launch_paged_prefill_codec<ONECAT_KV_FP16>(desc, cur_dev,
                                                         cu_stream);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD:

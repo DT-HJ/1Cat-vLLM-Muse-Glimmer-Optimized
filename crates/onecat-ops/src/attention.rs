@@ -55,6 +55,51 @@ pub fn qk_norm_mrope_kv_write(desc: &OnecatQkNormMropeKvDesc, stream: OnecatStre
     Ok(())
 }
 
+/// Arguments of [`kv_nvfp4_dequant`].
+pub struct KvNvfp4Dequant {
+    pub k_cache: DevicePtr,
+    pub v_cache: DevicePtr,
+    pub k_scales: DevicePtr,
+    pub v_scales: DevicePtr,
+    pub block_table: DevicePtr,
+    pub seq_lens: DevicePtr,
+    pub out_k: DeviceMutPtr,
+    pub out_v: DeviceMutPtr,
+    pub num_seqs: i32,
+    pub max_blocks_per_seq: i32,
+    pub block_size: i32,
+    pub num_kv_heads: i32,
+    pub head_dim: i32,
+    /// Number of logical blocks to expand per sequence (`ceil(max_kv_len / block_size)`).
+    pub grid_blocks: i32,
+}
+
+/// Expands the NVFP4 KV blocks referenced by `block_table`/`seq_lens` into FP16 staging buffers
+/// that are indexed like an FP16 paged cache with identical block ids.
+#[inline]
+pub fn kv_nvfp4_dequant(a: &KvNvfp4Dequant, stream: OnecatStream) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_kv_nvfp4_dequant(
+            a.k_cache.as_ptr(),
+            a.v_cache.as_ptr(),
+            a.k_scales.as_ptr(),
+            a.v_scales.as_ptr(),
+            a.block_table.as_ptr() as *const i32,
+            a.seq_lens.as_ptr() as *const i32,
+            a.out_k.as_mut_ptr(),
+            a.out_v.as_mut_ptr(),
+            a.num_seqs,
+            a.max_blocks_per_seq,
+            a.block_size,
+            a.num_kv_heads,
+            a.head_dim,
+            a.grid_blocks,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn paged_attention(
     sess: &Session,

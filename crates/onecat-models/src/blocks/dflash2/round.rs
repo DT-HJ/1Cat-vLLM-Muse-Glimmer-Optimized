@@ -15,6 +15,36 @@ use crate::{
 use super::{DFlash2RoundLayout, SharedDFlash2Engine};
 
 impl SharedDFlash2Engine {
+    /// `(eff_b, dst_stride)` that `prepare_draft_round` will resolve for `round`, so ring
+    /// metadata can be staged before the draft kernels are launched.
+    pub fn plan_round_dims(
+        &self,
+        graph_cache: &GraphCache,
+        round: &MtpRoundInput,
+        bucket_size: Option<usize>,
+    ) -> (usize, usize) {
+        let actual_b = round.num_seqs as usize;
+        let active_k = (round.mtp_steps as usize).clamp(1, self.shared.steps);
+        let has_rope_delta = round.rope_pos_deltas.iter().any(|&d| d != 0);
+        let use_graph = !has_rope_delta
+            && bucket_size.is_some_and(|b| {
+                let draft_key =
+                    spec_graph_key(MTP_DRAFT_GRAPH_BASE, b, active_k, self.shared.steps);
+                let verify_key =
+                    spec_graph_key(MTP_VERIFY_GRAPH_BASE, b, active_k, self.shared.steps);
+                b <= self.shared.max_batch
+                    && graph_cache.has(draft_key)
+                    && graph_cache.has(verify_key)
+            });
+        let eff_b = if use_graph { bucket_size.unwrap_or(actual_b) } else { actual_b };
+        let dst_stride = if use_graph {
+            self.shared.host.max_blocks_per_seq_cap
+        } else {
+            (round.max_blocks_per_seq as usize).max(1)
+        };
+        (eff_b, dst_stride)
+    }
+
     /// Resolves round dimensions (supporting both Track A Fixed-K and Track B Adaptive Dynamic-K),
     /// populates the 5-slot draft metadata slab, performs per-row active-prefix `block_table` diff
     /// upload, and returns the resolved `DFlash2RoundLayout`.
@@ -476,7 +506,7 @@ impl SharedDFlash2Engine {
             } else {
                 self.ver_slot_ptr(1)
             };
-            let slot_ptr = self.ver_slot_ptr(2);
+            let slot_ptr = self.kv_write_slot_ptr();
             self.populate_context_kv(
                 sess,
                 (layout.eff_b * layout.k1) as i32,
@@ -567,7 +597,7 @@ impl SharedDFlash2Engine {
         } else {
             self.ver_slot_ptr(1)
         };
-        let slot_ptr = self.ver_slot_ptr(2);
+        let slot_ptr = self.kv_write_slot_ptr();
         self.populate_context_kv(
             sess,
             (eff_b * k1) as i32,

@@ -44,6 +44,13 @@ OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,
                                     OnecatDtype dtype, OnecatStream stream);
 
+// Same result as onecat_comm_all_reduce, but moves data with copy engines (no
+// SM copy loops) so it can run concurrently with GEMMs. FP16 TP2 with peer
+// access only; anything else falls back to onecat_comm_all_reduce.
+OnecatStatus onecat_comm_all_reduce_dma(OnecatComm comm, const void* send_buf,
+                                        void* recv_buf, size_t count,
+                                        OnecatDtype dtype, OnecatStream stream);
+
 // Broadcast raw bytes from `root_rank` across peers (used by .1cw weight loader
 // for 100+ GB/s NVLink shared-weight replication).
 OnecatStatus onecat_comm_broadcast(OnecatComm comm, void* buf, size_t nbytes,
@@ -78,9 +85,10 @@ OnecatStatus onecat_comm_recv(OnecatComm comm, void* buf, size_t nbytes,
 // Fused P2P AllReduce / DirectPush + Residual Add + RMSNorm descriptor.
 typedef struct OnecatCommRmsNormDesc {
   void* hidden_inout;
-  void* residual_inout;    // Input/output residual (or residual_out for overwrite_res)
+  void* residual_inout;  // Input/output residual (or residual_out for
+                         // overwrite_res)
   const void* norm_weight;
-  void* k16_output;        // Optional K16 output (NULL when unused)
+  void* k16_output;  // Optional K16 output (NULL when unused)
   int32_t num_tokens;
   int32_t hidden_size;
   float eps;
@@ -110,13 +118,15 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
 
 // 1-stage zero-barrier sentinel-push AllReduce + fused post-RMSNorm + residual
-// add + next pre-RMSNorm (sandwich-norm, FP16, optional K16-packed twin output).
+// add + next pre-RMSNorm (sandwich-norm, FP16, optional K16-packed twin
+// output).
 typedef struct OnecatCommSandwichNormDesc {
-  void* hidden_inout;            // [num_tokens, hidden_size] FP16 (in: partial, out: next normed)
-  void* residual_inout;          // [num_tokens, hidden_size] FP16 (updated in place)
+  void* hidden_inout;  // [num_tokens, hidden_size] FP16 (in: partial, out: next
+                       // normed)
+  void* residual_inout;  // [num_tokens, hidden_size] FP16 (updated in place)
   const void* post_norm_weight;  // [hidden_size] FP16
   const void* next_norm_weight;  // [hidden_size] FP16
-  void* k16_output;              // Optional K16 output of `hidden_inout` (NULL when unused)
+  void* k16_output;  // Optional K16 output of `hidden_inout` (NULL when unused)
   int32_t num_tokens;
   int32_t hidden_size;
   float post_eps;
@@ -127,22 +137,25 @@ typedef struct OnecatCommSandwichNormDesc {
 } OnecatCommSandwichNormDesc;
 
 OnecatStatus onecat_comm_1stage_push_sandwich_norm_fp16(
-    OnecatComm comm, const OnecatCommSandwichNormDesc* desc, OnecatStream stream);
+    OnecatComm comm, const OnecatCommSandwichNormDesc* desc,
+    OnecatStream stream);
 
 // 1-stage zero-barrier sentinel-push AllReduce + multi-stream wide residual
 // write + optional dual-read RMSNorm (FP16).
 typedef struct OnecatCommWideResDesc {
-  const void* streams_in;       // [num_tokens, num_streams, hidden_size] FP16
-  void* streams_out;            // [num_tokens, num_streams, hidden_size] FP16 (may alias streams_in)
-  const void* update_partial;   // [num_tokens, hidden_size] FP16 rank-local partial update
-  const float* write_logit;     // [num_streams] FP32
-  const float* retention_logit; // [num_streams] FP32
-  const float* read_logit1;     // [num_streams] FP32 (NULL to skip read1)
-  const void* norm_weight1;     // [hidden_size] FP16
-  void* out1;                   // [num_tokens, hidden_size] FP16
-  const float* read_logit2;     // [num_streams] FP32 (NULL to skip read2)
-  const void* norm_weight2;     // [hidden_size] FP16
-  void* out2;                   // [num_tokens, hidden_size] FP16
+  const void* streams_in;  // [num_tokens, num_streams, hidden_size] FP16
+  void* streams_out;  // [num_tokens, num_streams, hidden_size] FP16 (may alias
+                      // streams_in)
+  const void* update_partial;    // [num_tokens, hidden_size] FP16 rank-local
+                                 // partial update
+  const float* write_logit;      // [num_streams] FP32
+  const float* retention_logit;  // [num_streams] FP32
+  const float* read_logit1;      // [num_streams] FP32 (NULL to skip read1)
+  const void* norm_weight1;      // [hidden_size] FP16
+  void* out1;                    // [num_tokens, hidden_size] FP16
+  const float* read_logit2;      // [num_streams] FP32 (NULL to skip read2)
+  const void* norm_weight2;      // [hidden_size] FP16
+  void* out2;                    // [num_tokens, hidden_size] FP16
   int32_t num_tokens;
   int32_t num_streams;
   int32_t hidden_size;
@@ -184,8 +197,7 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle);
 void onecat_p2p_ll_release(void* handle);
 OnecatStatus onecat_p2p_ll_get_bufs(void* handle, void* out_bufs);
 
-OnecatStatus onecat_p2p_ll_top1x(void* handle,
-                                 const void* local_vals_or_packed,
+OnecatStatus onecat_p2p_ll_top1x(void* handle, const void* local_vals_or_packed,
                                  const int32_t* local_ids, int32_t* out_ids,
                                  void* out_gather_packed, int32_t num_rows,
                                  OnecatStream stream);

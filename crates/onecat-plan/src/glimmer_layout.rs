@@ -33,12 +33,13 @@ pub(crate) fn glimmer_hybrid_budget(
         return None;
     }
     let (global, swa) = glimmer_layer_split(model_cfg.num_hidden_layers);
-    let layout = crate::Inkling2CacheLayout::resolve(
+    let layout = crate::Inkling2CacheLayout::resolve_with_aux(
         global,
         swa,
         0,
         0,
         config.kv_codec,
+        crate::KvCodecKind::Fp16,
         config.block_size,
         (model_cfg.num_key_value_heads / config.tp_size).max(1),
         model_cfg.head_dim,
@@ -48,9 +49,15 @@ pub(crate) fn glimmer_hybrid_budget(
         if config.enable_prefix_cache { 16 } else { 0 },
     );
     let fixed = layout.total_swa_fixed_bytes as u64;
+    // NVFP4 global layers also need an FP16 K+V expansion pool indexed by block id.
+    let stage = if config.kv_codec == crate::KvCodecKind::Nvfp4Planar {
+        (4 * config.block_size * (model_cfg.num_key_value_heads / config.tp_size).max(1) * model_cfg.head_dim) as u64
+    } else {
+        0
+    };
     Some((
         kv_cache_bytes.saturating_sub(fixed),
         fixed,
-        (layout.total_global_bytes_per_block as u64).max(1),
+        (layout.total_global_bytes_per_block as u64 + stage).max(1),
     ))
 }

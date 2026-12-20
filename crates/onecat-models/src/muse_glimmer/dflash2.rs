@@ -75,7 +75,9 @@ impl MuseGlimmerRank {
             sess,
             input.num_tokens,
             DevicePtr::from_buf(&self.step_io.d_positions),
-            DevicePtr::from_buf(&self.step_io.d_slot_mapping),
+            self.swa_ring
+                .as_ref()
+                .map_or_else(|| DevicePtr::from_buf(&self.step_io.d_slot_mapping), |m| m.d_slot_mapping_dev_ptr()),
             &self.scratch.d_workspace,
             stream,
         )
@@ -97,7 +99,11 @@ impl MuseGlimmerRank {
             &self.step_io.d_block_table,
             &mut self.step_io.h_pad_block_table,
             stream,
-        )
+        )?;
+        if let Some(swa) = self.swa_ring.as_mut() {
+            swa.stage_verify_capture(bucket_size, k + 1, self.step_io.max_blocks_per_seq_cap, stream)?;
+        }
+        Ok(())
     }
 
     pub(super) fn forward_draft_prepared(
@@ -207,7 +213,11 @@ impl MuseGlimmerRank {
             .dflash2
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("MuseGlimmer DFlash-2 state not initialized"))?;
-        df.prepare_sync_capture_with_k(bucket_size, k, &self.step_io.d_block_table, stream)
+        df.prepare_sync_capture_with_k(bucket_size, k, &self.step_io.d_block_table, stream)?;
+        if let Some(swa) = self.swa_ring.as_mut() {
+            swa.stage_verify_capture(bucket_size, k + 1, self.step_io.max_blocks_per_seq_cap, stream)?;
+        }
+        Ok(())
     }
 
     pub(super) fn forward_sync_prepared(
@@ -222,7 +232,7 @@ impl MuseGlimmerRank {
             sess,
             (bucket_size * (k + 1)) as i32,
             df.ver_slot_ptr(1),
-            df.ver_slot_ptr(2),
+            df.kv_write_slot_ptr(),
             &self.scratch.d_workspace,
             stream,
         )
@@ -240,6 +250,19 @@ impl MuseGlimmerRank {
         let max_k = self.df_ref()?.max_steps();
         let lm_sharded = self.lm_head.is_sharded();
         let rank = self.shared.rank;
+        // Drafter KV is addressed in SWA-ring coordinates, so stage the ring metadata first.
+        let planned_dims = if self.swa_ring.is_some() {
+            let (eff_b, dst_stride) = self
+                .df_ref()?
+                .plan_round_dims(graph_cache, round, bucket_size);
+            if let Some(swa) = self.swa_ring.as_mut() {
+                self.step_io.unregister_decode_ring();
+                let _ = swa.stage_mtp_verify(round, eff_b, dst_stride, stream)?;
+            }
+            Some((eff_b, dst_stride))
+        } else {
+            None
+        };
         let layout = {
             let df = self
                 .dflash2
@@ -261,9 +284,10 @@ impl MuseGlimmerRank {
             )?
         };
         self.has_rope_pos_delta = layout.has_rope_delta;
-        if let Some(swa) = self.swa_ring.as_mut() {
-            self.step_io.unregister_decode_ring();
-            let _ = swa.stage_mtp_verify(round, layout.eff_b, layout.dst_stride, stream)?;
+        if let Some(p) = planned_dims
+            && p != (layout.eff_b, layout.dst_stride)
+        {
+            anyhow::bail!("drafter ring metadata staged for {p:?} but the round resolved to ({}, {})", layout.eff_b, layout.dst_stride);
         }
 
         let verify_lm_in_graph = layout.use_graph && self.lm_head.can_capture_argmax(comm);
@@ -348,7 +372,7 @@ impl MuseGlimmerRank {
                 sess,
                 (layout.eff_b * layout.k1) as i32,
                 pos_ptr,
-                df.ver_slot_ptr(2),
+                df.kv_write_slot_ptr(),
                 &self.scratch.d_workspace,
                 stream,
             )?;

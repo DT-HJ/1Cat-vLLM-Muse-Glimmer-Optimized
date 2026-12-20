@@ -4,7 +4,9 @@
 // Zero unsafe. Zero production `.unwrap()/.expect()`.
 
 mod dflash2;
+mod kv_budget;
 mod layers;
+mod layers_overlap;
 mod runner;
 mod types;
 mod vision;
@@ -17,9 +19,10 @@ use anyhow::{Result, bail};
 use onecat_ops::attention as ops_attention;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session, device_query};
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
 use onecat_plan::{
-    AccelerationProfile, CommAccelPolicy, ModelConfig, SM70ExecutionPlan, VramBudget,
+    KvCodecKind,
+    AccelerationProfile, CommAccelPolicy, ModelConfig, SM70ExecutionPlan,
 };
 use onecat_weights::{
     MuseGlimmerPackMeta, WeightArena, muse_glimmer_padded_vocab, parse_muse_glimmer_meta,
@@ -36,6 +39,7 @@ use crate::blocks::{
     StepStagingConfig, UnifiedLmHead, resolve_max_batch,
 };
 
+use self::kv_budget::{budget_shared_kv_blocks, drafter_codec, drafter_ring_bytes, swa_ring_codec};
 use self::layers::forward_backbone;
 use self::vision::GlimmerVisionState;
 pub use self::types::muse_glimmer_spec_widths_for_bucket;
@@ -256,6 +260,9 @@ impl MuseGlimmerRank {
         // Hybrid KV: sliding-window layers use a bounded per-sequence ring; only the global
         // layers draw from the shared paged pool.
         let hybrid_kv = onecat_plan::glimmer_hybrid_kv_enabled();
+        if plan.kv_codec == KvCodecKind::Nvfp4Planar && !hybrid_kv {
+            anyhow::bail!("--kv-codec nvfp4 on Muse Glimmer requires ONECAT_GLIMMER_HYBRID_KV=1");
+        }
         let num_layers_total = meta.num_hidden_layers;
         let swa_layer_ids: Vec<usize> = if hybrid_kv {
             (0..num_layers_total)
@@ -279,12 +286,14 @@ impl MuseGlimmerRank {
         }
         let num_prefix_state_slots = if hybrid_kv && plan.enable_prefix_cache { 16usize } else { 0 };
         let max_swa_window = meta.sliding_window;
-        let swa_layout = onecat_plan::Inkling2CacheLayout::resolve(
+        let swa_codec = swa_ring_codec(plan.kv_codec);
+        let swa_layout = onecat_plan::Inkling2CacheLayout::resolve_with_aux(
             num_global,
             num_swa,
             0,
             0,
             plan.kv_codec,
+            swa_codec,
             block_size,
             local_kv_heads as usize,
             head_dim as usize,
@@ -305,7 +314,15 @@ impl MuseGlimmerRank {
             df_meta.as_ref(),
             df_max_batch,
             max_step_tokens,
-            swa_layout.total_swa_fixed_bytes,
+            swa_layout.total_swa_fixed_bytes
+                + drafter_ring_bytes(
+                    df_meta.as_ref(),
+                    tp,
+                    block_size,
+                    (swa_layout.num_active_rings + 1) * swa_layout.ring_blocks + 1,
+                    num_prefix_state_slots * swa_layout.tail_blocks + 1,
+                    drafter_codec(plan.kv_codec),
+                ),
         )?;
         let kv_arena = PagedKvArena::alloc(
             sess,
@@ -318,6 +335,13 @@ impl MuseGlimmerRank {
             stream,
         )?;
 
+        // FP16 expansion target for NVFP4 global layers (indexed by physical block id).
+        let kv_stage = if plan.kv_codec == KvCodecKind::Nvfp4Planar {
+            let bytes = kv_arena.total_blocks * block_size * local_kv_heads as usize * head_dim as usize * 2;
+            Some((sess.alloc_zeroed(bytes, stream)?, sess.alloc_zeroed(bytes, stream)?))
+        } else {
+            None
+        };
         let max_kv_tokens = kv_arena.usable_blocks * block_size;
         let graph_max_kv_len = max_kv_tokens.min(max_pos).max(block_size) as i32;
         let max_blocks_per_seq_cap = (graph_max_kv_len as usize).div_ceil(block_size).max(1);
@@ -353,7 +377,7 @@ impl MuseGlimmerRank {
                 block_size,
                 local_kv_heads as usize,
                 head_dim as usize,
-                plan.kv_codec,
+                swa_codec,
                 usable_state_slots + 1 + num_prefix_state_slots,
                 usable_state_slots as i32,
                 (usable_state_slots + 1) as i32,
@@ -367,7 +391,10 @@ impl MuseGlimmerRank {
             None
         };
 
-        let dflash2 = if let Some(ref dm) = df_meta {
+        // The drafter layers are all sliding-window, so its KV lives in ring coordinates owned by
+        // the SWA ring manager (same block ids): the pool only needs the ring blocks.
+        let ring_pool_blocks = swa_ring.as_ref().map_or(total_kv_blocks, |m| m.arena.total_blocks);
+        let mut dflash2 = if let Some(ref dm) = df_meta {
             Some(SharedDFlash2Engine::init(
                 sess,
                 &arena,
@@ -380,9 +407,9 @@ impl MuseGlimmerRank {
                     rope_theta: meta.rope_theta,
                     tp_size: tp,
                     rank,
-                    kv_codec: plan.kv_codec,
+                    kv_codec: drafter_codec(plan.kv_codec),
                     block_size: block_size as i32,
-                    total_kv_blocks,
+                    total_kv_blocks: ring_pool_blocks,
                     max_pos,
                     max_step_tokens,
                     max_batch,
@@ -401,6 +428,12 @@ impl MuseGlimmerRank {
         } else {
             None
         };
+        if let (Some(df), Some(swa)) = (dflash2.as_mut(), swa_ring.as_ref()) {
+            df.set_ring_override(DevicePtr::from_buf(&swa.d_block_table), swa.d_slot_mapping_dev_ptr());
+            if num_prefix_state_slots > 0 && swa_layout.tail_blocks > 0 {
+                df.alloc_prefix_ring(sess, num_prefix_state_slots * swa_layout.tail_blocks + 1, stream)?;
+            }
+        }
 
         ops_mem::stream_sync(stream)?;
         let use_direct_push =
@@ -446,6 +479,12 @@ impl MuseGlimmerRank {
             d_ones_h,
             d_ones_d,
             kv_arena,
+            kv_stage,
+            ov_meta: if plan.tp_size > 1 && std::env::var_os("ONECAT_GLIMMER_NO_OVERLAP").is_none() {
+                Some(layers_overlap::OverlapMeta::alloc(sess)?)
+            } else {
+                None
+            },
             kv_loc,
             graph_max_kv_len,
             use_direct_push,
@@ -645,63 +684,6 @@ impl MuseGlimmerRank {
         self.project_exact_logits(sess, lm_in, lm_rows, true, stream)?;
         Ok(ForwardOutcome::Completed(self.lm_head.logits_ptr()))
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn budget_shared_kv_blocks(
-    sess: &Session,
-    arena: &WeightArena,
-    plan: &SM70ExecutionPlan,
-    tp: usize,
-    num_layers: usize,
-    block_size: usize,
-    local_kv_heads: usize,
-    head_dim: usize,
-    df_meta: Option<&DFlash2Meta>,
-    df_max_batch: usize,
-    max_step_tokens: usize,
-    fixed_bytes: usize,
-) -> Result<usize> {
-    let main_data =
-        (block_size * local_kv_heads * head_dim * plan.kv_codec.bytes_per_elem_x2()) / 2;
-    let main_scale = if plan.kv_codec.has_scales() {
-        block_size * local_kv_heads * std::mem::size_of::<f32>()
-    } else {
-        0
-    };
-    let main_per_blk = (num_layers * 2 * (main_data + main_scale)).max(1);
-    let (df_per_blk, df_scratch) = match df_meta {
-        Some(dm) => (
-            dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
-            dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens),
-        ),
-        None => (0, 0),
-    };
-    let per_blk = main_per_blk + df_per_blk;
-    let free_now = device_query(sess.device_id())
-        .map_or(plan.vram.kv_cache_bytes, |q| q.free_vram_bytes) as usize;
-    let graph_headroom = if df_meta.is_some() && plan.enable_cudagraph {
-        1024 * 1024 * 1024
-    } else if plan.enable_cudagraph {
-        512 * 1024 * 1024
-    } else {
-        256 * 1024 * 1024
-    };
-    let weight_delta = (arena.manifest.arena_bytes as usize)
-        .saturating_sub(plan.vram.estimated_weights_bytes as usize);
-    let plan_budget = (plan.vram.kv_cache_bytes as usize)
-        .saturating_sub(weight_delta)
-        .saturating_sub(df_scratch)
-        .saturating_sub(fixed_bytes)
-        .saturating_sub(graph_headroom);
-    let live_budget = free_now
-        .saturating_sub(df_scratch)
-        .saturating_sub(fixed_bytes)
-        .saturating_sub(graph_headroom);
-    let usable_bytes = plan_budget.min(live_budget);
-    let blocks = (usable_bytes / per_blk).min(plan.vram.num_kv_blocks.max(1));
-    VramBudget::require_blocks(blocks, 2)?;
-    Ok(blocks)
 }
 
 fn load_or_fallback_meta(

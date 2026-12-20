@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L2 Attention (RoPE, KV Codecs, Flash-V100, QSA, MLA,
 // DSpark) SM70 Kernel C ABI.
-// STRICT HYGIENE: 100% pure C. Zero CUDA / cuBLAS / NCCL / Torch / Python headers.
+// STRICT HYGIENE: 100% pure C. Zero CUDA / cuBLAS / NCCL / Torch / Python
+// headers.
 #pragma once
 
 #include "onecat/types.h"
@@ -52,6 +53,16 @@ typedef struct OnecatQkNormRopeKvDesc {
 OnecatStatus onecat_qk_norm_rope_kv_write(const OnecatQkNormRopeKvDesc* desc,
                                           OnecatStream stream);
 
+// Expands the NVFP4 KV blocks referenced by `block_table` (rows trimmed to
+// `seq_lens`) into FP16 `out_k`/`out_v` laid out like an FP16 paged cache with
+// the same block ids.
+OnecatStatus onecat_kv_nvfp4_dequant(
+    const void* k_cache, const void* v_cache, const void* k_scales,
+    const void* v_scales, const int32_t* block_table, const int32_t* seq_lens,
+    void* out_k, void* out_v, int32_t num_seqs, int32_t max_blocks_per_seq,
+    int32_t block_size, int32_t num_kv_heads, int32_t head_dim,
+    int32_t grid_blocks, OnecatStream stream);
+
 typedef struct OnecatQkNormMropeKvDesc {
   void* q;  // [num_tokens, num_q_heads, head_dim] FP16 (in-place norm+mrope)
   void* k;  // [num_tokens, num_kv_heads, head_dim] FP16
@@ -61,12 +72,12 @@ typedef struct OnecatQkNormMropeKvDesc {
   const void* cos_sin_cache;       // Optional [max_pos, rotary_dim] FP32
   const int32_t* mrope_positions;  // [num_tokens, 3] INT32 ([T, H, W])
   const int32_t* slot_mapping;     // Optional [num_tokens] physical KV slot
-  void* k_cache;   // [num_blocks, kv_block_size, num_kv_heads, head_dim]
-  void* v_cache;   // [num_blocks, kv_block_size, num_kv_heads, head_dim]
-  void* k_scales;  // Optional [num_blocks, kv_block_size, num_kv_heads] FP32
-  void* v_scales;  // Optional [num_blocks, kv_block_size, num_kv_heads] FP32
-  double rope_theta;               // Used when cos_sin_cache == NULL
-  int32_t mrope_section[3];        // [sec_t, sec_h, sec_w], sum == rotary_dim/2
+  void* k_cache;      // [num_blocks, kv_block_size, num_kv_heads, head_dim]
+  void* v_cache;      // [num_blocks, kv_block_size, num_kv_heads, head_dim]
+  void* k_scales;     // Optional [num_blocks, kv_block_size, num_kv_heads] FP32
+  void* v_scales;     // Optional [num_blocks, kv_block_size, num_kv_heads] FP32
+  double rope_theta;  // Used when cos_sin_cache == NULL
+  int32_t mrope_section[3];  // [sec_t, sec_h, sec_w], sum == rotary_dim/2
   int32_t num_tokens;
   int32_t num_q_heads;
   int32_t num_kv_heads;
@@ -215,8 +226,8 @@ typedef struct OnecatQsaPreIndexDesc {
   bool write_ring;
 } OnecatQsaPreIndexDesc;
 
-OnecatStatus onecat_attn_qsa_pre_index_fp16(
-    const OnecatQsaPreIndexDesc* desc, OnecatStream stream);
+OnecatStatus onecat_attn_qsa_pre_index_fp16(const OnecatQsaPreIndexDesc* desc,
+                                            OnecatStream stream);
 
 typedef struct OnecatQsaTopkPagesDesc {
   const float* scores;
@@ -247,9 +258,11 @@ OnecatStatus onecat_qsa_topk_pages_merge_sharded(
     const OnecatQsaTopkPagesDesc* desc, const void* gathered_pairs,
     int32_t shard_count, OnecatStream stream);
 
-OnecatStatus onecat_qsa_sparse_decode_gated(
-    OnecatSession sess, const OnecatQsaSparseAttnDesc* desc, const void* q_gate,
-    int32_t min_sparse_kv_len, OnecatStream stream);
+OnecatStatus onecat_qsa_sparse_decode_gated(OnecatSession sess,
+                                            const OnecatQsaSparseAttnDesc* desc,
+                                            const void* q_gate,
+                                            int32_t min_sparse_kv_len,
+                                            OnecatStream stream);
 
 OnecatStatus onecat_qsa_sparse_prefill_union_d256_fp16(
     OnecatSession sess, const OnecatQsaSparseAttnDesc* desc, const void* q_gate,
@@ -339,8 +352,8 @@ OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_fp16(
     const OnecatQsaFusedPrepDesc* desc, OnecatStream stream);
 
 OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
-    const OnecatQsaFusedPrepDesc* desc, OnecatKvCodec kv_codec,
-    float* k_scales, float* v_scales, OnecatStream stream);
+    const OnecatQsaFusedPrepDesc* desc, OnecatKvCodec kv_codec, float* k_scales,
+    float* v_scales, OnecatStream stream);
 
 typedef struct OnecatSpecCtxKvWriteDesc {
   const void* ctx_kv_all;
@@ -531,17 +544,17 @@ OnecatStatus onecat_attn_mla_prep_fp16(const OnecatMlaPrepDesc* desc,
                                        OnecatStream stream);
 
 typedef struct OnecatSpecDraftPrepDesc {
-  void* q_inout;               // draft_prep only (NULL for ctx_prep_ring)
+  void* q_inout;  // draft_prep only (NULL for ctx_prep_ring)
   const void* kv_raw_fp16;
   const void* kv_norm_w_fp16;
-  void* out_kv_fp16;           // ring_fp16 or query_kv_out
+  void* out_kv_fp16;  // ring_fp16 or query_kv_out
   const float* cos_sin_cache;
   const int32_t* state_slots;  // ctx_prep_ring only
   const int32_t* positions;
-  int32_t count;               // count or num_tokens
-  int32_t num_q_heads;         // draft_prep only
-  int32_t head_dim;            // <= 0 defaults to 512
-  int32_t ring_len;            // ctx_prep_ring only
+  int32_t count;        // count or num_tokens
+  int32_t num_q_heads;  // draft_prep only
+  int32_t head_dim;     // <= 0 defaults to 512
+  int32_t ring_len;     // ctx_prep_ring only
   int32_t max_position;
   float norm_eps;
 } OnecatSpecDraftPrepDesc;
@@ -585,12 +598,9 @@ OnecatStatus onecat_attn_c2_commit_accept_fp32(
     const int32_t* accept_idx, float* partial_state_fp32, int32_t num_seqs,
     int32_t verify_k, OnecatStream stream);
 
-OnecatStatus onecat_kv_block_copy_fp16(void* cache_fp16,
-                                       const int32_t* src_blocks,
-                                       const int32_t* dst_blocks,
-                                       int32_t num_pairs,
-                                       int32_t elems_per_block,
-                                       OnecatStream stream);
+OnecatStatus onecat_kv_block_copy_fp16(
+    void* cache_fp16, const int32_t* src_blocks, const int32_t* dst_blocks,
+    int32_t num_pairs, int32_t elems_per_block, OnecatStream stream);
 
 // ---- Relative-Bias Paged Attention, Log-Scaling Tau & Per-Head L2-Clip ----
 OnecatStatus onecat_attn_log_scaling_tau(const int32_t* positions,
@@ -599,11 +609,12 @@ OnecatStatus onecat_attn_log_scaling_tau(const int32_t* positions,
                                          float alpha, OnecatStream stream);
 
 typedef struct OnecatQrClipScaleDesc {
-  void* q_inout;               // [num_tokens, num_q_heads, head_dim] FP16
-  void* r_inout;               // Optional [num_tokens, num_q_heads, d_rel] FP16
-  const void* q_scale;         // Optional [num_q_heads, head_dim] or [num_q_heads] FP16
-  const void* r_scale;         // Optional [num_q_heads, d_rel] or [num_q_heads] FP16
-  const float* tau_fp32;       // Optional [num_tokens] FP32 (global layers only)
+  void* q_inout;  // [num_tokens, num_q_heads, head_dim] FP16
+  void* r_inout;  // Optional [num_tokens, num_q_heads, d_rel] FP16
+  const void*
+      q_scale;  // Optional [num_q_heads, head_dim] or [num_q_heads] FP16
+  const void* r_scale;    // Optional [num_q_heads, d_rel] or [num_q_heads] FP16
+  const float* tau_fp32;  // Optional [num_tokens] FP32 (global layers only)
   int32_t num_tokens;
   int32_t num_q_heads;
   int32_t head_dim;
@@ -619,13 +630,13 @@ OnecatStatus onecat_attn_qr_l2_clip_scale(const OnecatQrClipScaleDesc* desc,
                                           OnecatStream stream);
 
 typedef struct OnecatKvClipNormWriteDesc {
-  const void* k;                 // [num_tokens, num_kv_heads, head_dim] FP16
-  const void* v;                 // [num_tokens, num_kv_heads, head_dim] FP16
-  const int32_t* slot_mapping;   // [num_tokens]
-  void* k_cache;                 // [num_blocks, block_size, num_kv_heads, head_dim]
-  void* v_cache;                 // [num_blocks, block_size, num_kv_heads, head_dim]
-  float* k_scales;               // Optional per-(slot, kv_head) FP32 scale
-  float* v_scales;               // Optional per-(slot, kv_head) FP32 scale
+  const void* k;                // [num_tokens, num_kv_heads, head_dim] FP16
+  const void* v;                // [num_tokens, num_kv_heads, head_dim] FP16
+  const int32_t* slot_mapping;  // [num_tokens]
+  void* k_cache;    // [num_blocks, block_size, num_kv_heads, head_dim]
+  void* v_cache;    // [num_blocks, block_size, num_kv_heads, head_dim]
+  float* k_scales;  // Optional per-(slot, kv_head) FP32 scale
+  float* v_scales;  // Optional per-(slot, kv_head) FP32 scale
   int32_t num_tokens;
   int32_t num_kv_heads;
   int32_t head_dim;
@@ -640,20 +651,20 @@ OnecatStatus onecat_attn_kv_clip_norm_write(
     const OnecatKvClipNormWriteDesc* desc, OnecatStream stream);
 
 typedef struct OnecatRelPagedAttnDesc {
-  const void* q;                   // [num_tokens, num_q_heads, head_dim] FP16
-  const void* r;                   // Optional [num_tokens, num_q_heads, d_rel] FP16
-  const void* rel_logits_proj;     // Optional [d_rel, rel_extent] FP16
-  const void* k_cache;             // [num_blocks, block_size, num_kv_heads, head_dim]
-  const void* v_cache;             // [num_blocks, block_size, num_kv_heads, head_dim]
-  const float* k_scales;           // Optional
-  const float* v_scales;           // Optional
+  const void* q;  // [num_tokens, num_q_heads, head_dim] FP16
+  const void* r;  // Optional [num_tokens, num_q_heads, d_rel] FP16
+  const void* rel_logits_proj;  // Optional [d_rel, rel_extent] FP16
+  const void* k_cache;    // [num_blocks, block_size, num_kv_heads, head_dim]
+  const void* v_cache;    // [num_blocks, block_size, num_kv_heads, head_dim]
+  const float* k_scales;  // Optional
+  const float* v_scales;  // Optional
   const int32_t* block_table;      // [num_seqs, max_blocks_per_seq]
   const int32_t* seq_lens;         // [num_seqs]
   const int32_t* query_start_loc;  // [num_seqs + 1]
-  const void* gate;                // Optional [num_tokens, num_q_heads, head_dim] FP16
-  const void* sinks;               // Optional [num_tokens, num_q_heads] FP16
-  void* output;                    // [num_tokens, num_q_heads, head_dim] FP16
-  void* workspace;                 // Scratch for Split-K decode
+  const void* gate;   // Optional [num_tokens, num_q_heads, head_dim] FP16
+  const void* sinks;  // Optional [num_tokens, num_q_heads] FP16
+  void* output;       // [num_tokens, num_q_heads, head_dim] FP16
+  void* workspace;    // Scratch for Split-K decode
   size_t workspace_bytes;
   int32_t num_seqs;
   int32_t num_tokens;
@@ -675,14 +686,15 @@ OnecatStatus onecat_rel_paged_attention(OnecatSession sess,
                                         const OnecatRelPagedAttnDesc* desc,
                                         OnecatStream stream);
 
-// ---- Decode Context Parallelism (DCP): Sharded KV Slot Map, Paged LSE & Combine ----
+// ---- Decode Context Parallelism (DCP): Sharded KV Slot Map, Paged LSE &
+// Combine ----
 typedef struct OnecatDcpSlotMapDesc {
   const int32_t* virtual_slots;  // [num_tokens] virtual slot_mapping (or < 0)
-  int32_t* phys_slots;           // [num_tokens] physical slot for this DCP rank (or -1)
+  int32_t* phys_slots;  // [num_tokens] physical slot for this DCP rank (or -1)
   int32_t num_tokens;
   int32_t block_size;
-  int32_t dcp_size;              // power-of-2 >= 2
-  int32_t dcp_rank;              // [0, dcp_size)
+  int32_t dcp_size;  // power-of-2 >= 2
+  int32_t dcp_rank;  // [0, dcp_size)
   int32_t virtual_dummy_block;
   int32_t phys_dummy_block;
 } OnecatDcpSlotMapDesc;
@@ -691,21 +703,28 @@ OnecatStatus onecat_attn_dcp_map_slots(const OnecatDcpSlotMapDesc* desc,
                                        OnecatStream stream);
 
 typedef struct OnecatDcpPagedLseDesc {
-  const void* q;                   // [dcp_size, num_tokens, local_q_heads, head_dim] FP16
-  const void* k_cache;             // [phys_blocks, block_size, num_kv_heads, head_dim]
-  const void* v_cache;             // [phys_blocks, block_size, num_kv_heads, head_dim]
-  const float* k_scales;           // Optional FP32 [phys_blocks, block_size, num_kv_heads]
-  const float* v_scales;           // Optional FP32 [phys_blocks, block_size, num_kv_heads]
-  const int32_t* block_table;      // [num_seqs, max_blocks_per_seq] virtual block IDs
-  const int32_t* topk_pages;       // Optional [num_tokens, topk_num_pages] (QSA sparse)
+  const void* q;        // [dcp_size, num_tokens, local_q_heads, head_dim] FP16
+  const void* k_cache;  // [phys_blocks, block_size, num_kv_heads, head_dim]
+  const void* v_cache;  // [phys_blocks, block_size, num_kv_heads, head_dim]
+  const float*
+      k_scales;  // Optional FP32 [phys_blocks, block_size, num_kv_heads]
+  const float*
+      v_scales;  // Optional FP32 [phys_blocks, block_size, num_kv_heads]
+  const int32_t*
+      block_table;  // [num_seqs, max_blocks_per_seq] virtual block IDs
+  const int32_t*
+      topk_pages;  // Optional [num_tokens, topk_num_pages] (QSA sparse)
   const int32_t* seq_lens;         // [num_seqs]
   const int32_t* query_start_loc;  // [num_seqs + 1]
-  const int32_t* query_positions;  // Optional [num_tokens] (used when topk_pages != NULL)
-  void* out_local;                 // [dcp_size, num_tokens, local_q_heads, head_dim] FP16 (or strided)
-  float* lse_local;                // [dcp_size, num_tokens, local_q_heads] FP32 (or strided)
-  void* workspace;                 // Split-K partial scratch
+  const int32_t*
+      query_positions;  // Optional [num_tokens] (used when topk_pages != NULL)
+  void* out_local;   // [dcp_size, num_tokens, local_q_heads, head_dim] FP16 (or
+                     // strided)
+  float* lse_local;  // [dcp_size, num_tokens, local_q_heads] FP32 (or strided)
+  void* workspace;   // Split-K partial scratch
   size_t workspace_bytes;
-  int64_t peer_stride_bytes;       // 0 = contiguous separate arrays; >0 = byte stride per sub-rank
+  int64_t peer_stride_bytes;  // 0 = contiguous separate arrays; >0 = byte
+                              // stride per sub-rank
   int32_t num_seqs;
   int32_t num_tokens;
   int32_t max_q_len;
@@ -730,17 +749,20 @@ OnecatStatus onecat_attn_dcp_paged_lse(OnecatSession sess,
                                        OnecatStream stream);
 
 typedef struct OnecatDcpLseCombineDesc {
-  const void* out_partials;       // Shard 0 FP16 [num_tokens, num_q_heads, head_dim]
-  const float* lse_partials;      // Shard 0 FP32 [num_tokens, num_q_heads]
-  const void* peer_out_base;      // Optional shard 1 FP16 base (2-shard zero-copy fast path)
-  const float* peer_lse_base;     // Optional shard 1 FP32 base
-  const void* q_gate;             // Optional [num_tokens, num_q_heads, head_dim] FP16 sigmoid gate
-  void* output;                   // [num_tokens, num_q_heads, head_dim] FP16
-  int64_t peer_stride_bytes;      // Byte stride between shards when peer_out_base == NULL
+  const void* out_partials;  // Shard 0 FP16 [num_tokens, num_q_heads, head_dim]
+  const float* lse_partials;   // Shard 0 FP32 [num_tokens, num_q_heads]
+  const void* peer_out_base;   // Optional shard 1 FP16 base (2-shard zero-copy
+                               // fast path)
+  const float* peer_lse_base;  // Optional shard 1 FP32 base
+  const void*
+      q_gate;  // Optional [num_tokens, num_q_heads, head_dim] FP16 sigmoid gate
+  void* output;               // [num_tokens, num_q_heads, head_dim] FP16
+  int64_t peer_stride_bytes;  // Byte stride between shards when peer_out_base
+                              // == NULL
   int32_t num_tokens;
   int32_t num_q_heads;
   int32_t head_dim;
-  int32_t num_shards;             // dcp_size >= 2
+  int32_t num_shards;  // dcp_size >= 2
 } OnecatDcpLseCombineDesc;
 
 OnecatStatus onecat_attn_dcp_lse_combine(const OnecatDcpLseCombineDesc* desc,

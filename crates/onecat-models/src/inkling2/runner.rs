@@ -378,7 +378,7 @@ impl ModelRunner for Inkling2Rank {
                 .dspark
                 .as_ref()
                 .and_then(|ds| Some((ds.prefix_swa_kv_arena.as_ref()?, ds.swa_kv_arena.as_ref()?)));
-            swa.restore_prefix_tails(copies, dspark_arenas, stream)?;
+            swa.restore_prefix_tails(copies, dspark_arenas, None, stream)?;
         }
         Ok(())
     }
@@ -390,7 +390,7 @@ impl ModelRunner for Inkling2Rank {
                 .dspark
                 .as_ref()
                 .is_some_and(|ds| ds.prefix_swa_kv_arena.is_some());
-            swa.save_prefix_tails(copies, defer_dspark, stream)?;
+            swa.save_prefix_tails(copies, defer_dspark, None, stream)?;
         }
         Ok(())
     }
