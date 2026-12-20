@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1Cat-vLLM 2.0.0 — L2 NVFP4 QPN2 SOTA HMMA884 Projections & Paired Batch (SM70).
-// STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
+// 1Cat-vLLM 2.0.0 — L2 NVFP4 QPN2 SOTA HMMA884 Projections & Paired Batch
+// (SM70). STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups.
+// lmem == 0.
 
 #include "dense_tiled_hmma.cuh"
 #include "nvfp4_qpn2_sota.cuh"
@@ -426,7 +427,6 @@ __global__ __launch_bounds__(
   if constexpr (RowTiles >= 5) emit_row_tile(acc4, 4);
 }
 
-
 __global__ __launch_bounds__(256, 4) void nvfp4_qpn2_pack_k16_kernel(
     const half* __restrict__ src, half* __restrict__ dst, int m, int k) {
   const int vec_k = k >> 3;  // uint4s per row (2 per K16 group)
@@ -437,8 +437,7 @@ __global__ __launch_bounds__(256, 4) void nvfp4_qpn2_pack_k16_kernel(
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        idx < total; idx += stride) {
     const int row = static_cast<int>(idx / static_cast<size_t>(vec_k));
-    const int col_u4 =
-        static_cast<int>(idx - static_cast<size_t>(row) * vec_k);
+    const int col_u4 = static_cast<int>(idx - static_cast<size_t>(row) * vec_k);
     const size_t dst_idx =
         (static_cast<size_t>(col_u4 >> 1) * static_cast<size_t>(m) +
          static_cast<size_t>(row)) *
@@ -456,13 +455,18 @@ template <int FixedK, int TileCols, int SplitK, bool DirectPush, int PushWorld,
           bool SingleRow = false>
 __global__ __launch_bounds__(
     TileCols* SplitK,
-    (TileCols == 32 && SplitK == 8) ? 4 : (64 / TileCols))
-    void nvfp4_qpn2_proj_m8_sm70_kernel(const uint8_t* __restrict__ codes,
-                                        const uint8_t* __restrict__ scales,
-                                        const half* __restrict__ input,
-                                        half* __restrict__ output, int n,
-                                        int k_arg, int m, float global_scale,
-                                        DirectPushMailbox mb) {
+    (TileCols == 32 && SplitK == 8)
+        ? 4
+        : (64 /
+           TileCols)) void nvfp4_qpn2_proj_m8_sm70_kernel(const uint8_t* __restrict__ codes,
+                                                          const uint8_t* __restrict__ scales,
+                                                          const half* __restrict__ input,
+                                                          half* __restrict__ output,
+                                                          int n, int k_arg,
+                                                          int m,
+                                                          float global_scale,
+                                                          DirectPushMailbox
+                                                              mb) {
   static_assert(TileCols == 16 || TileCols == 32);
   static_assert(!DirectPush ||
                 ((TileCols == 16 || TileCols == 32) && SplitK >= 8 &&
@@ -481,7 +485,8 @@ __global__ __launch_bounds__(
   const int warp = (threadIdx.x >> 5) * (32 / TileCols) + (qp / kQuadsPerTile);
   uint32_t hoisted_raw_gen = 0u;
   if constexpr (kHoistSlot) {
-    if (lane == 0 && static_cast<int>(threadIdx.x) < ((m * TileCols + 31) & ~31)) {
+    if (lane == 0 &&
+        static_cast<int>(threadIdx.x) < ((m * TileCols + 31) & ~31)) {
       hoisted_raw_gen = dp_ld_cv_u32(mb.push_gen);
     }
   }
@@ -501,9 +506,9 @@ __global__ __launch_bounds__(
   const uint2* code_ptr = reinterpret_cast<const uint2*>(codes) +
                           static_cast<size_t>(tile) * groups_k16 * 32 +
                           static_cast<size_t>(g_begin) * 32 + mapped_lane;
-  const uint8_t* scale_ptr =
-      scales + static_cast<size_t>(tile) * groups_k16 * 32 +
-      static_cast<size_t>(g_begin) * 32 + mapped_lane;
+  const uint8_t* scale_ptr = scales +
+                             static_cast<size_t>(tile) * groups_k16 * 32 +
+                             static_cast<size_t>(g_begin) * 32 + mapped_lane;
   const half* a_ptr =
       input +
       (SingleRow ? static_cast<size_t>(0) : static_cast<size_t>(safe_row) * k) +
@@ -541,8 +546,8 @@ __global__ __launch_bounds__(
           bits = dp_escape_u16(__half_as_ushort(out_h));
         }
         const uint32_t slot = (__shfl_sync(0xffffffffu, raw_gen, 0) + 1u) & 1u;
-        dp_pack_and_push_warp<TileCols, PushWorld>(
-            bits, valid, 0, out_tile, lane_col, n, slot, mb);
+        dp_pack_and_push_warp<TileCols, PushWorld>(bits, valid, 0, out_tile,
+                                                   lane_col, n, slot, mb);
       }
     } else {
       const int active_epi_threads = ((m * TileCols + 31) & ~31);
@@ -565,8 +570,8 @@ __global__ __launch_bounds__(
           bits = dp_escape_u16(__half_as_ushort(out_h));
         }
         const uint32_t slot = (__shfl_sync(0xffffffffu, raw_gen, 0) + 1u) & 1u;
-        dp_pack_and_push_warp<TileCols, PushWorld>(
-            bits, valid, row, out_tile, lane_col, n, slot, mb);
+        dp_pack_and_push_warp<TileCols, PushWorld>(bits, valid, row, out_tile,
+                                                   lane_col, n, slot, mb);
       }
     }
   } else {
@@ -596,13 +601,11 @@ __global__ __launch_bounds__(
 
 // Compile-time-K unrolled M=1..8 fused Gate+Up+SiLU*Mul kernel (32 warps/SM).
 template <int FixedK, int TileCols, bool SingleRow = false>
-__global__ __launch_bounds__(16 * TileCols, 64 / TileCols)
-    void nvfp4_qpn2_gated_proj_m8_sm70_kernel(const uint8_t* __restrict__ codes,
-                                              const uint8_t* __restrict__ scales,
-                                              const half* __restrict__ input,
-                                              half* __restrict__ output,
-                                              int hidden, int k_arg, int m,
-                                              float global_scale) {
+__global__
+__launch_bounds__(16 * TileCols, 64 / TileCols) void nvfp4_qpn2_gated_proj_m8_sm70_kernel(
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    const half* __restrict__ input, half* __restrict__ output, int hidden,
+    int k_arg, int m, float global_scale) {
   static_assert(TileCols == 16 || TileCols == 32);
   constexpr int kSplitK = 8;
   constexpr int kQuadsPerTile = TileCols / 8;
@@ -623,10 +626,9 @@ __global__ __launch_bounds__(16 * TileCols, 64 / TileCols)
   const int mapped_lane =
       (TileCols == 32)
           ? lane
-          : ((lane & 19) |
-             (((qp % kQuadsPerTile) +
-               (out_tile % (32 / TileCols)) * kQuadsPerTile)
-              << 2));
+          : ((lane & 19) | (((qp % kQuadsPerTile) +
+                             (out_tile % (32 / TileCols)) * kQuadsPerTile)
+                            << 2));
   const int local_row = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int safe_row = SingleRow ? 0 : ((local_row < m) ? local_row : 0);
 
@@ -637,9 +639,9 @@ __global__ __launch_bounds__(16 * TileCols, 64 / TileCols)
   const uint2* code_ptr = reinterpret_cast<const uint2*>(codes) +
                           static_cast<size_t>(tile) * groups_k16 * 32 +
                           static_cast<size_t>(g_begin) * 32 + mapped_lane;
-  const uint8_t* scale_ptr =
-      scales + static_cast<size_t>(tile) * groups_k16 * 32 +
-      static_cast<size_t>(g_begin) * 32 + mapped_lane;
+  const uint8_t* scale_ptr = scales +
+                             static_cast<size_t>(tile) * groups_k16 * 32 +
+                             static_cast<size_t>(g_begin) * 32 + mapped_lane;
   const half* a_ptr =
       input +
       (SingleRow ? static_cast<size_t>(0) : static_cast<size_t>(safe_row) * k) +
@@ -694,7 +696,8 @@ __global__ __launch_bounds__(16 * TileCols, 64 / TileCols)
 // compute 16 Gate cols and qp=2,3 compute matching 16 Up cols on the SAME
 // K-group & SAME A load (halving L1/TEX A requests vs separate Gate/Up warps).
 template <int FixedK, bool SingleRow = false>
-__global__ __launch_bounds__(256, 4) void nvfp4_qpn2_gated_qpsplit_m8_sm70_kernel(
+__global__
+__launch_bounds__(256, 4) void nvfp4_qpn2_gated_qpsplit_m8_sm70_kernel(
     const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
     const half* __restrict__ input, half* __restrict__ output, int hidden,
     int k_arg, int m, float global_scale) {
@@ -707,7 +710,7 @@ __global__ __launch_bounds__(256, 4) void nvfp4_qpn2_gated_qpsplit_m8_sm70_kerne
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int qp = (lane >> 2) & 3;
-  const int proj = qp >> 1;   // 0=gate (qp=0,1), 1=up (qp=2,3)
+  const int proj = qp >> 1;  // 0=gate (qp=0,1), 1=up (qp=2,3)
   const int sub_qp = qp & 1;
   const int out_tile16 = static_cast<int>(blockIdx.x);
   const int half_sel = out_tile16 & 1;
@@ -724,9 +727,9 @@ __global__ __launch_bounds__(256, 4) void nvfp4_qpn2_gated_qpsplit_m8_sm70_kerne
   const uint2* code_ptr = reinterpret_cast<const uint2*>(codes) +
                           static_cast<size_t>(tile) * groups_k16 * 32 +
                           static_cast<size_t>(g_begin) * 32 + mapped_lane;
-  const uint8_t* scale_ptr =
-      scales + static_cast<size_t>(tile) * groups_k16 * 32 +
-      static_cast<size_t>(g_begin) * 32 + mapped_lane;
+  const uint8_t* scale_ptr = scales +
+                             static_cast<size_t>(tile) * groups_k16 * 32 +
+                             static_cast<size_t>(g_begin) * 32 + mapped_lane;
   const half* a_ptr =
       input +
       (SingleRow ? static_cast<size_t>(0) : static_cast<size_t>(safe_row) * k) +
@@ -782,16 +785,13 @@ __global__ __launch_bounds__(256, 4) void nvfp4_qpn2_gated_qpsplit_m8_sm70_kerne
   }
 }
 
-
 template <int Split, int RowTiles, bool Gated, int MinBlocks>
-__global__ __launch_bounds__(Split * 32, MinBlocks)
-    void nvfp4_qpn2_pair_batch_sm70_kernel(const uint8_t* __restrict__ codes,
-                                           const uint8_t* __restrict__ scales,
-                                           const half* __restrict__ input_k16,
-                                           half* __restrict__ output,
-                                           half* __restrict__ k16_output,
-                                           int width, int k, int m,
-                                           float global_scale) {
+__global__
+__launch_bounds__(Split * 32, MinBlocks) void nvfp4_qpn2_pair_batch_sm70_kernel(
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+    const half* __restrict__ input_k16, half* __restrict__ output,
+    half* __restrict__ k16_output, int width, int k, int m,
+    float global_scale) {
   static_assert(RowTiles >= 2 && RowTiles <= 4);
   __shared__ float partial[2][Split][256];
 
@@ -1018,10 +1018,9 @@ namespace onecat::sm70::nvfp4_detail {
 
 OnecatStatus launch_pack_k16(const half* src, half* dst, int m, int k,
                              cudaStream_t stream) {
-  const size_t total_u4 =
-      static_cast<size_t>(m) * static_cast<size_t>(k >> 3);
-  const int blocks =
-      static_cast<int>(std::min<size_t>(ceil_div<size_t>(total_u4, 256u), 65535u));
+  const size_t total_u4 = static_cast<size_t>(m) * static_cast<size_t>(k >> 3);
+  const int blocks = static_cast<int>(
+      std::min<size_t>(ceil_div<size_t>(total_u4, 256u), 65535u));
   nvfp4_qpn2_pack_k16_kernel<<<blocks, 256, 0, stream>>>(src, dst, m, k);
   return check_kernel_launch("nvfp4_qpn2_pack_k16_kernel");
 }
@@ -1031,12 +1030,14 @@ OnecatStatus launch_pack_k16(const half* src, half* dst, int m, int k,
 //   - M = 9..40: K16-packed cooperative/paired/qp-split batch kernels
 //   - Optional DirectPush epilogue (when direct_push == true)
 //   - Optional k16_output twin (when fuse_silu_mul && out_k16 != nullptr)
-OnecatStatus launch_nvfp4_qpn2_sota(
-    const uint8_t* codes, const uint8_t* scales, const half* a_fp16,
-    const half* a_k16, float global_scale, half* output, half* out_k16,
-    void* workspace, size_t workspace_bytes, int m, int n_out, int k,
-    bool fuse_silu_mul, bool direct_push, DirectPushMailbox mb,
-    int push_world, cudaStream_t stream) {
+OnecatStatus launch_nvfp4_qpn2_sota(const uint8_t* codes, const uint8_t* scales,
+                                    const half* a_fp16, const half* a_k16,
+                                    float global_scale, half* output,
+                                    half* out_k16, void* workspace,
+                                    size_t workspace_bytes, int m, int n_out,
+                                    int k, bool fuse_silu_mul, bool direct_push,
+                                    DirectPushMailbox mb, int push_world,
+                                    cudaStream_t stream) {
   const int n_tiles = n_out >> 5;
   const int groups_k16 = k >> 4;
   constexpr int kSmCount = 80;  // Tesla V100 SM70
@@ -1075,12 +1076,18 @@ OnecatStatus launch_nvfp4_qpn2_sota(
                                           k, m, global_scale);
           }
         };
-        if (k == 5120) launch_qpsplit.template operator()<5120>();
-        else launch_qpsplit.template operator()<0>();
+        if (k == 5120)
+          launch_qpsplit.template operator()<5120>();
+        else
+          launch_qpsplit.template operator()<0>();
         return check_kernel_launch("nvfp4_qpn2_gated_qpsplit_m8_sm70_kernel");
       }
-      if (k == 5120) launch_gated.template operator()<5120, 32>();
-      else launch_gated.template operator()<0, 32>();
+      if (k == 5120)
+        launch_gated.template operator()<5120, 32>();
+      else if (k == 6656)
+        launch_gated.template operator()<6656, 32>();
+      else
+        launch_gated.template operator()<0, 32>();
       return check_kernel_launch("nvfp4_qpn2_gated_proj_m8_sm70_kernel");
     }
 
@@ -1110,15 +1117,23 @@ OnecatStatus launch_nvfp4_qpn2_sota(
         }
       };
       if (n_tiles < kSmCount && (groups_k16 % 16) == 0) {
-        if (k == 4352) launch_dp.template operator()<4352, 16, 16>();
-        else if (k == 1536) launch_dp.template operator()<1536, 16, 16>();
-        else if (k == 5120) launch_dp.template operator()<5120, 16, 16>();
-        else launch_dp.template operator()<0, 16, 16>();
+        if (k == 4352)
+          launch_dp.template operator()<4352, 16, 16>();
+        else if (k == 1536)
+          launch_dp.template operator()<1536, 16, 16>();
+        else if (k == 5120)
+          launch_dp.template operator()<5120, 16, 16>();
+        else
+          launch_dp.template operator()<0, 16, 16>();
       } else if (n_tiles <= 2 * kSmCount && (groups_k16 % 16) == 0) {
-        if (k == 4352) launch_dp.template operator()<4352, 32, 16>();
-        else if (k == 1536) launch_dp.template operator()<1536, 32, 16>();
-        else if (k == 5120) launch_dp.template operator()<5120, 32, 16>();
-        else launch_dp.template operator()<0, 32, 16>();
+        if (k == 4352)
+          launch_dp.template operator()<4352, 32, 16>();
+        else if (k == 1536)
+          launch_dp.template operator()<1536, 32, 16>();
+        else if (k == 5120)
+          launch_dp.template operator()<5120, 32, 16>();
+        else
+          launch_dp.template operator()<0, 32, 16>();
       } else if ((groups_k16 % 16) == 0 && k >= 2048) {
         launch_dp.template operator()<0, 32, 16>();
       } else if ((groups_k16 % 8) == 0) {
@@ -1144,22 +1159,44 @@ OnecatStatus launch_nvfp4_qpn2_sota(
       }
     };
     if ((groups_k16 % 16) == 0 && n_tiles < kSmCount && groups_k16 >= 32) {
-      if (k == 5120) launch_std.template operator()<5120, 16, 16>();
-      else if (k == 4352) launch_std.template operator()<4352, 16, 16>();
-      else if (k == 1536) launch_std.template operator()<1536, 16, 16>();
-      else launch_std.template operator()<0, 16, 16>();
+      if (k == 5120)
+        launch_std.template operator()<5120, 16, 16>();
+      else if (k == 4352)
+        launch_std.template operator()<4352, 16, 16>();
+      else if (k == 1536)
+        launch_std.template operator()<1536, 16, 16>();
+      else if (k == 2048)
+        launch_std.template operator()<2048, 16, 16>();
+      else if (k == 6656)
+        launch_std.template operator()<6656, 16, 16>();
+      else if (k == 9984)
+        launch_std.template operator()<9984, 16, 16>();
+      else
+        launch_std.template operator()<0, 16, 16>();
       return check_kernel_launch("nvfp4_qpn2_proj_m8_sm70_kernel");
     }
     if ((groups_k16 % 16) == 0 && n_tiles <= 2 * kSmCount && groups_k16 >= 32) {
-      if (k == 5120) launch_std.template operator()<5120, 32, 16>();
-      else if (k == 4352) launch_std.template operator()<4352, 32, 16>();
-      else if (k == 1536) launch_std.template operator()<1536, 32, 16>();
-      else launch_std.template operator()<0, 32, 16>();
+      if (k == 5120)
+        launch_std.template operator()<5120, 32, 16>();
+      else if (k == 4352)
+        launch_std.template operator()<4352, 32, 16>();
+      else if (k == 1536)
+        launch_std.template operator()<1536, 32, 16>();
+      else if (k == 2048)
+        launch_std.template operator()<2048, 32, 16>();
+      else if (k == 6656)
+        launch_std.template operator()<6656, 32, 16>();
+      else if (k == 9984)
+        launch_std.template operator()<9984, 32, 16>();
+      else
+        launch_std.template operator()<0, 32, 16>();
       return check_kernel_launch("nvfp4_qpn2_proj_m8_sm70_kernel");
     }
     if ((groups_k16 % 8) == 0) {
-      if (k == 5120) launch_std.template operator()<5120, 32, 8>();
-      else launch_std.template operator()<0, 32, 8>();
+      if (k == 5120)
+        launch_std.template operator()<5120, 32, 8>();
+      else
+        launch_std.template operator()<0, 32, 8>();
       return check_kernel_launch("nvfp4_qpn2_proj_m8_sm70_kernel");
     }
     return ONECAT_ERR_UNSUPPORTED;
@@ -1316,8 +1353,8 @@ OnecatStatus launch_nvfp4_qpn2_sota(
     return check_kernel_launch("nvfp4_qpn2_pair_batch_sm70_kernel");
   }
 
-  return launch_nvfp4_coop_batch_std(codes, scales, packed_in, output, m,
-                                     n_out, k, global_scale, stream);
+  return launch_nvfp4_coop_batch_std(codes, scales, packed_in, output, m, n_out,
+                                     k, global_scale, stream);
 }
 
 OnecatStatus launch_nvfp4_direct_kernel(const OnecatGemmNvfp4Desc* desc,
