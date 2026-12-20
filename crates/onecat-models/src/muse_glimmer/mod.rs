@@ -9,6 +9,7 @@ mod runner;
 mod types;
 
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
@@ -53,7 +54,16 @@ pub struct MuseGlimmerRank {
     dflash2: Option<SharedDFlash2Engine>,
     capture_spec_k: usize,
     has_rope_pos_delta: bool,
+    /// Local KL-gate tool: when `ONECAT_DUMP_LOGITS_FILE` is set, every prefill step appends the
+    /// exact full-vocab FP16 logits of all its token rows (rank 0 writes, all ranks gather).
+    logit_dump: Option<LogitDump>,
 }
+
+struct LogitDump {
+    writer: Option<BufWriter<fs::File>>,
+}
+
+const LOGIT_DUMP_TILE: usize = 64;
 
 impl MuseGlimmerRank {
     pub fn new(
@@ -365,7 +375,66 @@ impl MuseGlimmerRank {
             dflash2,
             capture_spec_k: df_steps,
             has_rope_pos_delta: false,
+            logit_dump: match std::env::var("ONECAT_DUMP_LOGITS_FILE") {
+                Ok(path) if !path.is_empty() => Some(LogitDump {
+                    writer: if rank == 0 {
+                        Some(BufWriter::new(fs::File::create(&path)?))
+                    } else {
+                        None
+                    },
+                }),
+                _ => None,
+            },
         })
+    }
+
+    /// Appends exact FP16 logits (unpadded vocab columns) for every token row of this prefill step.
+    /// All ranks run the same tiles in lockstep because the vocab-sharded gather is collective.
+    fn dump_prefill_logits(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let tile = LOGIT_DUMP_TILE.min(self.lm_head.max_logit_rows_cap().max(1));
+        let vocab = self.lm_head.vocab_size as usize;
+        let keep = match self.lm_head.unpadded_vocab_size {
+            0 => vocab,
+            n => n as usize,
+        };
+        let mut start = 0usize;
+        while start < num_tokens as usize {
+            let n = tile.min(num_tokens as usize - start);
+            let idx: Vec<i32> = (start..start + n).map(|t| t as i32).collect();
+            let (lm_in, rows) = self.lm_head.select_lm_input(
+                &self.scratch.d_hidden,
+                n as i32,
+                num_tokens,
+                Some(&idx),
+                true,
+                stream,
+            )?;
+            self.project_exact_logits(sess, lm_in, rows, false, stream)?;
+            let ptr = self.lm_head.gather_full_logits(comm, rows, stream)?;
+            if let Some(w) = self.logit_dump.as_mut().and_then(|d| d.writer.as_mut()) {
+                let mut host = vec![0u16; n * vocab];
+                ops_mem::memcpy_d2h_slice_async(&mut host, DevicePtr::from_raw(ptr), stream)?;
+                ops_mem::stream_sync(stream)?;
+                for row in host.chunks_exact(vocab) {
+                    for v in &row[..keep] {
+                        w.write_all(&v.to_le_bytes())?;
+                    }
+                }
+            } else {
+                ops_mem::stream_sync(stream)?;
+            }
+            start += n;
+        }
+        if let Some(w) = self.logit_dump.as_mut().and_then(|d| d.writer.as_mut()) {
+            w.flush()?;
+        }
+        Ok(())
     }
 
     /// Applies `output_multiplier` (for unscaled FP16 `lm_head`), projects logits, and applies
@@ -462,6 +531,9 @@ impl MuseGlimmerRank {
         )?;
         if !completed {
             return Ok(ForwardOutcome::Aborted);
+        }
+        if self.logit_dump.is_some() && logit_token_indices.is_some() && num_seqs == 1 {
+            self.dump_prefill_logits(sess, comm, num_tokens, stream)?;
         }
         let (lm_in, lm_rows) = self.lm_head.select_lm_input(
             &self.scratch.d_hidden,

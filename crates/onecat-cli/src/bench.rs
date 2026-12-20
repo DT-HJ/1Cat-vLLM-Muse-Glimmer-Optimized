@@ -445,6 +445,12 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
         plan.accel.lm_head.reason
     );
 
+    // Local KL-gate tool (not part of the product CLI): prefill the given token sequences one by one
+    // while the model runner dumps full-vocab logits (see `ONECAT_DUMP_LOGITS_FILE`).
+    if let Ok(path) = std::env::var("ONECAT_DUMP_TOKENS_JSON") {
+        return crate::logit_dump::run_logit_dump(&engine, &path).await;
+    }
+
     // 1. Greedy deterministic prompt check
     println!("\n=== Greedy Determinism Check ===");
     let prompt_tokens = engine.encode(prompt)?;

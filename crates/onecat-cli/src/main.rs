@@ -3,6 +3,7 @@
 
 mod audit_ptx;
 mod bench;
+mod logit_dump;
 mod bench_report;
 mod cache_cmd;
 mod cli_args;
