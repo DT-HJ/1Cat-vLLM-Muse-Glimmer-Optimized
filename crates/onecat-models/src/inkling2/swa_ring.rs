@@ -22,6 +22,7 @@ pub(crate) type RingCopyFn<'a> = dyn FnMut(usize, usize, usize) -> Result<()> + 
 pub(crate) struct SwaRingManager {
     pub(crate) arena: PagedKvArena,
     prefix_arena: Option<PagedKvArena>,
+    #[allow(dead_code)]
     pub(crate) ring_blocks: usize,
     /// Per-ring start block offset and block count (length `num_active_rings + 1`, last = dummy).
     pub(crate) ring_base: Vec<usize>,

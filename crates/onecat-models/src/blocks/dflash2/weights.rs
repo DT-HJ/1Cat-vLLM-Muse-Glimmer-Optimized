@@ -397,7 +397,6 @@ impl SharedDFlash2Engine {
 
         let bt_cap = df_max_batch * host.max_blocks_per_seq_cap.max(1);
         let kv_codec = host.kv_codec.to_ffi();
-        let max_step_tokens = host.max_step_tokens;
         let dummy_kv_block = host.dummy_kv_block;
         let shared = Arc::new(DFlash2Shared {
             host,
