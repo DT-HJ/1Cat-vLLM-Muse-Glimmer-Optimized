@@ -34,6 +34,12 @@ impl ModelRunner for MuseGlimmerRank {
         if let Some(swa) = self.swa_ring.as_mut() {
             self.step_io.unregister_decode_ring();
             swa.reset_slots(&input.reset_state_slots);
+            if let Some(df) = self.dflash2.as_ref() {
+                let mut f = |dst: usize, src: usize, len: usize| df.copy_ring_to_ring(dst, src, len, stream);
+                swa.ensure_big_ring_for_step(input, Some(&mut f), stream)?;
+            } else {
+                swa.ensure_big_ring_for_step(input, None, stream)?;
+            }
             swa.stage_step(input, stream)?;
         }
         Ok(())

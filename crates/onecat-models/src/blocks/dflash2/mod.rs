@@ -145,6 +145,23 @@ impl DFlash2Meta {
         df_max_batch: usize,
         max_step_tokens: usize,
     ) -> usize {
+        self.estimate_scratch_vram_bytes_with_caps(
+            tp_size,
+            df_max_batch,
+            max_step_tokens,
+            max_step_tokens,
+            max_step_tokens,
+        )
+    }
+
+    pub fn estimate_scratch_vram_bytes_with_caps(
+        &self,
+        tp_size: usize,
+        df_max_batch: usize,
+        _max_step_tokens: usize,
+        tap_cap: usize,
+        ctx_chunk_cap: usize,
+    ) -> usize {
         let tp = tp_size.max(1);
         let h = self.hidden_size as usize;
         let k1 = self.max_steps() + 1;
@@ -153,10 +170,13 @@ impl DFlash2Meta {
         let inter_local = (self.intermediate_size / tp).max(1);
         let q_dim_local = (self.num_attention_heads / tp).max(1) * (self.head_dim as usize);
         let kv_dim_local = (self.num_key_value_heads / tp).max(1) * (self.head_dim as usize);
+        let tap_toks = tap_cap.max(max_df_toks);
+        let cat_toks = ctx_chunk_cap.max(1).min(tap_toks);
+        let kv_tmp_toks = cat_toks.max(max_df_toks);
 
         // Aux taps + aux concat + ctx_hidden + ctx_kv_all + draft activations
-        let tap_bytes = (n_taps * 2 + 1) * max_step_tokens * h * 2;
-        let kv_tmp_bytes = max_step_tokens * kv_dim_local * 4
+        let tap_bytes = (n_taps * tap_toks + (n_taps + 1) * cat_toks) * h * 2;
+        let kv_tmp_bytes = kv_tmp_toks * kv_dim_local * 4
             + max_df_toks * self.num_layers * 2 * kv_dim_local * 2;
         let draft_act_bytes = max_df_toks * (h * 12 + q_dim_local * 4 + inter_local * 6);
 
@@ -306,6 +326,10 @@ pub struct DFlash2Shared {
     pub df_kv_bytes: usize,
     pub df_scale_off: usize,
     pub m8_all_ctx_kv: Option<PackedM8Weight>,
+    /// Capacity (rows) of each `d_aux_taps` buffer.
+    pub tap_cap: usize,
+    /// Sub-chunk capacity (rows) of `d_aux_cat` / `d_ctx_hidden` / `d_draft_{k,v}`.
+    pub ctx_chunk_cap: usize,
 }
 
 /// Private per-lane scratch for tapping target hidden states and writing shared DFlash2 context KV.
@@ -459,7 +483,7 @@ impl SharedDFlash2Engine {
             d_draft_k: &self.d_draft_k,
             d_draft_v: &self.d_draft_v,
             d_ctx_kv_all: Some(&self.d_ctx_kv_all),
-            ctx_chunk_cap: self.shared.host.max_step_tokens.max(1),
+            ctx_chunk_cap: self.shared.ctx_chunk_cap.max(1),
             allow_global_bss: true,
         }
     }
@@ -545,6 +569,51 @@ impl SharedDFlash2Engine {
 
     /// Copies `n` blocks between the live ring buffers and the prefix snapshot buffers across all
     /// drafter layers. `to_prefix`: ring -> prefix, otherwise prefix -> ring.
+    /// Copies `n` physical blocks within the DFlash-2 ring KV arena (used when migrating a slot
+    /// between small and big SWA rings).
+    pub fn copy_ring_to_ring(
+        &self,
+        dst_blk: usize,
+        src_blk: usize,
+        n: usize,
+        stream: onecat_ops::OnecatStream,
+    ) -> Result<()> {
+        use onecat_ops::mem as ops_mem;
+        if n == 0 || dst_blk == src_blk {
+            return Ok(());
+        }
+        let h = &self.shared.host;
+        let heads = self.shared.local_kv_heads as usize;
+        let data_pb = (h.block_size as usize * heads * self.shared.head_dim as usize
+            * h.kv_codec.bytes_per_elem_x2())
+            / 2;
+        let scale_pb = if h.kv_codec.has_scales() {
+            h.block_size as usize * heads * std::mem::size_of::<f32>()
+        } else {
+            0
+        };
+        let scale_off = self.shared.df_scale_off;
+        for bufs in [&self.shared.k_caches, &self.shared.v_caches] {
+            for b in bufs {
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf_offset(b, dst_blk * data_pb),
+                    DevicePtr::from_buf_offset(b, src_blk * data_pb),
+                    n * data_pb,
+                    stream,
+                )?;
+                if scale_pb > 0 {
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_buf_offset(b, scale_off + dst_blk * scale_pb),
+                        DevicePtr::from_buf_offset(b, scale_off + src_blk * scale_pb),
+                        n * scale_pb,
+                        stream,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn copy_ring_blocks(
         &self,
         to_prefix: bool,

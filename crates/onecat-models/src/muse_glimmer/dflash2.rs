@@ -71,13 +71,31 @@ impl MuseGlimmerRank {
         let Some(ref df) = self.dflash2 else {
             return Ok(());
         };
+        let tap_cap = df.shared.tap_cap;
+        let (sync_toks, tok_off) = if input.num_tokens as usize > tap_cap {
+            if input.num_seqs == 1 {
+                (tap_cap as i32, (input.num_tokens as usize) - tap_cap)
+            } else {
+                // Multi-seq batch exceeded `tap_cap`; skip drafter sync (never OOB, target intact).
+                return Ok(());
+            }
+        } else {
+            (input.num_tokens, 0)
+        };
+        let pos_ptr = DevicePtr::from_buf(&self.step_io.d_positions).byte_add(tok_off * 4);
+        let slot_ptr = self
+            .swa_ring
+            .as_ref()
+            .map_or_else(
+                || DevicePtr::from_buf(&self.step_io.d_slot_mapping),
+                |m| m.d_slot_mapping_dev_ptr(),
+            )
+            .byte_add(tok_off * 4);
         df.prefill_sync(
             sess,
-            input.num_tokens,
-            DevicePtr::from_buf(&self.step_io.d_positions),
-            self.swa_ring
-                .as_ref()
-                .map_or_else(|| DevicePtr::from_buf(&self.step_io.d_slot_mapping), |m| m.d_slot_mapping_dev_ptr()),
+            sync_toks,
+            pos_ptr,
+            slot_ptr,
             &self.scratch.d_workspace,
             stream,
         )

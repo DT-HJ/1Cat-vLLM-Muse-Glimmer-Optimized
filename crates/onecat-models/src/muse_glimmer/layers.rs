@@ -256,15 +256,29 @@ pub(super) fn forward_backbone(
 
         // 2g. Tap post-layer residual stream for DFlash-2 when layer `i` is in `target_layer_ids`.
         if let (Some(df_sh), Some(taps)) = (df_shared, df_aux_taps) {
-            df_sh.capture_target_hidden_into(
-                i,
-                &sc.d_residual,
-                taps,
-                num_tokens,
-                false,
-                comm,
-                stream,
-            )?;
+            let nt = num_tokens as usize;
+            if nt <= df_sh.tap_cap {
+                df_sh.capture_target_hidden_into(
+                    i,
+                    &sc.d_residual,
+                    taps,
+                    num_tokens,
+                    false,
+                    comm,
+                    stream,
+                )?;
+            } else if num_seqs == 1 {
+                let keep_start = nt - df_sh.tap_cap;
+                df_sh.capture_target_hidden_rows_at(
+                    i,
+                    &sc.d_residual,
+                    taps,
+                    keep_start,
+                    0,
+                    df_sh.tap_cap,
+                    stream,
+                )?;
+            }
         }
         pacer.after_layer(i, stream)?;
     }

@@ -287,6 +287,8 @@ impl MuseGlimmerRank {
         let num_prefix_state_slots = if hybrid_kv && plan.enable_prefix_cache { 16usize } else { 0 };
         let max_swa_window = meta.sliding_window;
         let swa_codec = swa_ring_codec(plan.kv_codec);
+        let swa_small_chunk = max_step_tokens.min(kv_budget::DECOUPLE_CAP_TOKENS);
+        let swa_use_big_ring = max_step_tokens > swa_small_chunk && num_swa > 0;
         let swa_layout = onecat_plan::Inkling2CacheLayout::resolve_with_aux(
             num_global,
             num_swa,
@@ -298,10 +300,35 @@ impl MuseGlimmerRank {
             local_kv_heads as usize,
             head_dim as usize,
             if num_swa > 0 { max_swa_window } else { 0 },
-            max_step_tokens,
+            swa_small_chunk,
             max_batch,
             num_prefix_state_slots,
         );
+        let swa_big_ring_blocks = if swa_use_big_ring {
+            onecat_plan::Inkling2CacheLayout::compute_ring_blocks(
+                max_swa_window,
+                max_step_tokens,
+                block_size,
+            )
+        } else {
+            swa_layout.ring_blocks
+        };
+        let swa_ring_total_blocks = if swa_use_big_ring {
+            swa_big_ring_blocks
+                + swa_layout.num_active_rings * swa_layout.ring_blocks
+                + 1
+                + 1
+        } else {
+            swa_layout.swa_ring_total_blocks
+        };
+        let swa_prefix_total_blocks = swa_layout.swa_prefix_total_blocks;
+        let swa_aux_bpb = onecat_plan::Inkling2CacheLayout::bytes_per_block_per_visit(
+            block_size,
+            local_kv_heads as usize,
+            head_dim as usize,
+            swa_codec,
+        );
+        let swa_fixed_bytes = num_swa * (swa_ring_total_blocks + swa_prefix_total_blocks) * swa_aux_bpb;
         let total_kv_blocks = budget_shared_kv_blocks(
             sess,
             &arena,
@@ -314,13 +341,13 @@ impl MuseGlimmerRank {
             df_meta.as_ref(),
             df_max_batch,
             max_step_tokens,
-            swa_layout.total_swa_fixed_bytes
+            swa_fixed_bytes
                 + drafter_ring_bytes(
                     df_meta.as_ref(),
                     tp,
                     block_size,
-                    (swa_layout.num_active_rings + 1) * swa_layout.ring_blocks + 1,
-                    num_prefix_state_slots * swa_layout.tail_blocks + 1,
+                    swa_ring_total_blocks,
+                    swa_prefix_total_blocks,
                     drafter_codec(plan.kv_codec),
                 ),
         )?;
@@ -374,26 +401,52 @@ impl MuseGlimmerRank {
             let usable_state_slots = df_meta.as_ref().map_or(max_batch, |_| {
                 max_batch + 2 + df_max_batch * (df_steps + 1)
             });
-            Some(SwaRingManager::alloc(
-                sess,
-                num_swa,
-                swa_layout.num_active_rings,
-                swa_layout.ring_blocks,
-                swa_layout.tail_blocks,
-                max_swa_window,
-                block_size,
-                local_kv_heads as usize,
-                head_dim as usize,
-                swa_codec,
-                usable_state_slots + 1 + num_prefix_state_slots,
-                usable_state_slots as i32,
-                (usable_state_slots + 1) as i32,
-                num_prefix_state_slots,
-                max_batch,
-                max_step_tokens,
-                max_blocks_per_seq_cap,
-                stream,
-            )?)
+            let mgr = if swa_use_big_ring {
+                SwaRingManager::alloc_with_big_ring(
+                    sess,
+                    num_swa,
+                    swa_layout.num_active_rings,
+                    swa_layout.ring_blocks,
+                    swa_big_ring_blocks,
+                    swa_small_chunk,
+                    swa_layout.tail_blocks,
+                    max_swa_window,
+                    block_size,
+                    local_kv_heads as usize,
+                    head_dim as usize,
+                    swa_codec,
+                    usable_state_slots + 1 + num_prefix_state_slots,
+                    usable_state_slots as i32,
+                    (usable_state_slots + 1) as i32,
+                    num_prefix_state_slots,
+                    max_batch,
+                    max_step_tokens,
+                    max_blocks_per_seq_cap,
+                    stream,
+                )?
+            } else {
+                SwaRingManager::alloc(
+                    sess,
+                    num_swa,
+                    swa_layout.num_active_rings,
+                    swa_layout.ring_blocks,
+                    swa_layout.tail_blocks,
+                    max_swa_window,
+                    block_size,
+                    local_kv_heads as usize,
+                    head_dim as usize,
+                    swa_codec,
+                    usable_state_slots + 1 + num_prefix_state_slots,
+                    usable_state_slots as i32,
+                    (usable_state_slots + 1) as i32,
+                    num_prefix_state_slots,
+                    max_batch,
+                    max_step_tokens,
+                    max_blocks_per_seq_cap,
+                    stream,
+                )?
+            };
+            Some(mgr)
         } else {
             None
         };
@@ -401,8 +454,9 @@ impl MuseGlimmerRank {
         // The drafter layers are all sliding-window, so its KV lives in ring coordinates owned by
         // the SWA ring manager (same block ids): the pool only needs the ring blocks.
         let ring_pool_blocks = swa_ring.as_ref().map_or(total_kv_blocks, |m| m.arena.total_blocks);
+        let df_cap = max_step_tokens.min(kv_budget::DECOUPLE_CAP_TOKENS);
         let mut dflash2 = if let Some(ref dm) = df_meta {
-            Some(SharedDFlash2Engine::init(
+            Some(SharedDFlash2Engine::init_with_caps(
                 sess,
                 &arena,
                 dm,
@@ -430,6 +484,8 @@ impl MuseGlimmerRank {
                     mask_token_id: None,
                     draft_head_mode: DFlash2DraftHeadMode::QpnOrCertify,
                 },
+                df_cap,
+                df_cap,
                 stream,
             )?)
         } else {

@@ -126,6 +126,19 @@ impl SharedDFlash2Engine {
         host: DFlash2HostConfig,
         stream: OnecatStream,
     ) -> Result<Self> {
+        let cap = host.max_step_tokens.max(1);
+        Self::init_with_caps(sess, arena, meta, host, cap, cap, stream)
+    }
+
+    pub fn init_with_caps(
+        sess: &Session,
+        arena: &WeightArena,
+        meta: &DFlash2Meta,
+        host: DFlash2HostConfig,
+        tap_cap_req: usize,
+        ctx_chunk_cap_req: usize,
+        stream: OnecatStream,
+    ) -> Result<Self> {
         if !matches!(
             host.kv_codec,
             KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
@@ -305,14 +318,19 @@ impl SharedDFlash2Engine {
             df_v_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
         }
 
+        let max_df_toks = df_max_batch * (df_steps + 1);
+        let tap_cap = tap_cap_req.max(max_df_toks).min(host.max_step_tokens.max(max_df_toks));
+        let ctx_chunk_cap = ctx_chunk_cap_req.max(1).min(tap_cap);
+        let kv_tmp_toks = ctx_chunk_cap.max(max_df_toks);
+
         let mut d_aux_taps = Vec::with_capacity(target_layer_ids.len());
         for _ in 0..target_layer_ids.len() {
-            d_aux_taps.push(sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?);
+            d_aux_taps.push(sess.alloc_buffer(tap_cap * (df_hidden as usize) * 2)?);
         }
         let d_aux_cat = sess.alloc_buffer(
-            host.max_step_tokens * target_layer_ids.len() * (df_hidden as usize) * 2,
+            ctx_chunk_cap * target_layer_ids.len() * (df_hidden as usize) * 2,
         )?;
-        let d_ctx_hidden = sess.alloc_buffer(host.max_step_tokens * (df_hidden as usize) * 2)?;
+        let d_ctx_hidden = sess.alloc_buffer(ctx_chunk_cap * (df_hidden as usize) * 2)?;
 
         let k1 = df_steps + 1;
         let max_df_toks = df_max_batch * k1;
@@ -413,6 +431,8 @@ impl SharedDFlash2Engine {
             df_kv_bytes,
             df_scale_off,
             m8_all_ctx_kv,
+            tap_cap,
+            ctx_chunk_cap,
         });
         let draft_mask_stride = df_max_batch * df_steps;
         let mut h_mask_row_ids = vec![0i32; (df_steps + 1) * draft_mask_stride];
@@ -467,8 +487,8 @@ impl SharedDFlash2Engine {
             d_draft_conv_delta: sess.alloc_buffer(max_df_toks * df_conv_delta_cols * 2)?,
             d_draft_conv_out: sess.alloc_buffer(max_df_toks * (df_hidden as usize) * 2)?,
             d_draft_q: sess.alloc_buffer(max_df_toks * df_q_dim * 2)?,
-            d_draft_k: sess.alloc_buffer(max_step_tokens * df_kv_dim * 2)?,
-            d_draft_v: sess.alloc_buffer(max_step_tokens * df_kv_dim * 2)?,
+            d_draft_k: sess.alloc_buffer(kv_tmp_toks * df_kv_dim * 2)?,
+            d_draft_v: sess.alloc_buffer(kv_tmp_toks * df_kv_dim * 2)?,
             d_draft_attn_out: sess.alloc_buffer(max_df_toks * df_q_dim * 2)?,
             d_draft_gate_up: sess.alloc_buffer(max_df_toks * 2 * (df_inter_local as usize) * 2)?,
             d_draft_mlp_mid: sess.alloc_buffer(max_df_toks * (df_inter_local as usize) * 2)?,

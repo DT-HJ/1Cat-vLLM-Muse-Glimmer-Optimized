@@ -23,6 +23,13 @@ pub(crate) struct SwaRingManager {
     pub(crate) arena: PagedKvArena,
     prefix_arena: Option<PagedKvArena>,
     pub(crate) ring_blocks: usize,
+    /// Per-ring start block offset and block count (length `num_active_rings + 1`, last = dummy).
+    pub(crate) ring_base: Vec<usize>,
+    pub(crate) ring_len: Vec<usize>,
+    /// Optional dedicated big ring (`Some(0)`) for single-seq steps exceeding `small_step_cap`.
+    pub(crate) big_ring: Option<usize>,
+    pub(crate) big_ring_free: bool,
+    pub(crate) small_step_cap: usize,
     pub(crate) tail_blocks: usize,
     pub(crate) max_swa_window: usize,
     pub(crate) block_size: usize,
@@ -81,6 +88,12 @@ impl SwaRingManager {
         let dummy_ring = num_active_rings;
         // Reserve 1 extra block at the end as `PagedKvArena::dummy_block`.
         let total_blocks = (num_active_rings + 1) * ring_blocks + 1;
+        let mut ring_base = Vec::with_capacity(num_active_rings + 1);
+        let mut ring_len = Vec::with_capacity(num_active_rings + 1);
+        for r in 0..=num_active_rings {
+            ring_base.push(r * ring_blocks);
+            ring_len.push(ring_blocks);
+        }
         let arena = PagedKvArena::alloc(
             sess,
             num_swa_layers,
@@ -117,6 +130,11 @@ impl SwaRingManager {
             arena,
             prefix_arena,
             ring_blocks,
+            ring_base,
+            ring_len,
+            big_ring: None,
+            big_ring_free: false,
+            small_step_cap: usize::MAX,
             tail_blocks,
             max_swa_window,
             block_size,
@@ -162,6 +180,207 @@ impl SwaRingManager {
         DevicePtr::from_buf(&self.d_slot_mapping)
     }
 
+    /// Like [`Self::alloc`], but gives ring `0` a larger `big_ring_blocks` capacity for
+    /// single-sequence steps advancing by more than `small_step_cap` tokens, keeps rings
+    /// `1..num_active_rings` at `small_ring_blocks`, and sizes `dummy_ring` to 1 block.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn alloc_with_big_ring(
+        sess: &Session,
+        num_swa_layers: usize,
+        num_active_rings: usize,
+        small_ring_blocks: usize,
+        big_ring_blocks: usize,
+        small_step_cap: usize,
+        tail_blocks: usize,
+        max_swa_window: usize,
+        block_size: usize,
+        local_kv_heads: usize,
+        head_dim: usize,
+        kv_codec: KvCodecKind,
+        total_state_slots: usize,
+        dummy_state_slot: i32,
+        prefix_slot_start: i32,
+        num_prefix_slots: usize,
+        max_batch: usize,
+        max_step_tokens: usize,
+        max_blocks_per_seq_cap: usize,
+        stream: OnecatStream,
+    ) -> Result<Self> {
+        let mut ring_base = Vec::with_capacity(num_active_rings + 1);
+        let mut ring_len = Vec::with_capacity(num_active_rings + 1);
+        let mut cursor = 0usize;
+        for r in 0..=num_active_rings {
+            let len = if r == 0 { big_ring_blocks } else { small_ring_blocks };
+            ring_base.push(cursor);
+            ring_len.push(len);
+            cursor += len;
+        }
+        let dummy_ring = num_active_rings + 1;
+        ring_base.push(cursor);
+        ring_len.push(1);
+        cursor += 1;
+        // Reserve 1 extra block at the end as `PagedKvArena::dummy_block`.
+        let total_blocks = cursor + 1;
+        let arena = PagedKvArena::alloc(
+            sess,
+            num_swa_layers,
+            total_blocks,
+            block_size,
+            local_kv_heads,
+            head_dim,
+            kv_codec,
+            stream,
+        )?;
+        let prefix_arena = if num_prefix_slots > 0 && tail_blocks > 0 {
+            Some(PagedKvArena::alloc(
+                sess,
+                num_swa_layers,
+                num_prefix_slots * tail_blocks + 1,
+                block_size,
+                local_kv_heads,
+                head_dim,
+                kv_codec,
+                stream,
+            )?)
+        } else {
+            None
+        };
+        let mut free_rings = VecDeque::with_capacity(num_active_rings);
+        for r in 1..=num_active_rings {
+            free_rings.push_back(r);
+        }
+        let bt_elems = max_batch.max(1) * max_blocks_per_seq_cap.max(1);
+        let tok_elems = max_step_tokens.max(1);
+        let d_block_table = sess.alloc_zeroed(bt_elems * 4, stream)?;
+        let d_slot_mapping = sess.alloc_zeroed(tok_elems * 4, stream)?;
+        Ok(Self {
+            arena,
+            prefix_arena,
+            ring_blocks: small_ring_blocks,
+            ring_base,
+            ring_len,
+            big_ring: Some(0),
+            big_ring_free: true,
+            small_step_cap,
+            tail_blocks,
+            max_swa_window,
+            block_size,
+            num_active_rings,
+            dummy_ring,
+            dummy_state_slot,
+            prefix_slot_start,
+            num_prefix_slots,
+            prefix_seq_len: vec![0; num_prefix_slots.max(1)],
+            prefix_gen: vec![0; num_prefix_slots.max(1)],
+            prefix_valid: vec![false; num_prefix_slots.max(1)],
+            pending_dspark_prefix_saves: Vec::new(),
+            slot_to_ring: vec![None; total_state_slots.max(1)],
+            slot_seq_len: vec![0; total_state_slots.max(1)],
+            slot_gen: vec![0; total_state_slots.max(1)],
+            next_gen: 1,
+            free_rings,
+            last_bt_stride: 0,
+            last_row_ring: vec![None; max_batch.max(1)],
+            max_batch: max_batch.max(1),
+            max_step_tokens: tok_elems,
+            max_blocks_per_seq_cap: max_blocks_per_seq_cap.max(1),
+            d_block_table,
+            d_slot_mapping,
+            h_block_table: vec![0i32; bt_elems],
+            h_slot_mapping: vec![0i32; tok_elems],
+            last_mtp_slots: Vec::new(),
+        })
+    }
+
+    /// Ensures any sequence in `input` advancing by more than `small_step_cap` tokens owns the
+    /// dedicated big ring, migrating (and copying live tail blocks for) the prior owner if needed.
+    pub(crate) fn ensure_big_ring_for_step(
+        &mut self,
+        input: &StepInput,
+        mut extra: Option<&mut RingCopyFn<'_>>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(big) = self.big_ring else {
+            return Ok(());
+        };
+        let num_seqs = input.num_seqs.max(0) as usize;
+        let mut need_big: Option<i32> = None;
+        for s in 0..num_seqs {
+            let q0 = input.query_start_loc.get(s).copied().unwrap_or(0).max(0) as usize;
+            let q1 = input.query_start_loc.get(s + 1).copied().unwrap_or(q0 as i32).max(q0 as i32) as usize;
+            if q1 - q0 > self.small_step_cap {
+                let slot = input.state_slots.get(s).copied().unwrap_or(self.dummy_state_slot);
+                if slot >= 0 && slot != self.dummy_state_slot {
+                    if need_big.is_some() {
+                        bail!("SwaRingManager: multiple sequences in one step exceed small_step_cap={}", self.small_step_cap);
+                    }
+                    need_big = Some(slot);
+                }
+            }
+        }
+        let Some(target_slot) = need_big else {
+            return Ok(());
+        };
+        let tu = target_slot as usize;
+        if self.slot_to_ring[tu] == Some(big) {
+            return Ok(());
+        }
+        // Evict current owner of `big` onto a free small ring (copying its live tail blocks).
+        if !self.big_ring_free {
+            let owner_idx = self.slot_to_ring.iter().position(|&r| r == Some(big));
+            if let Some(oi) = owner_idx {
+                let r_free = self.free_rings.pop_front().ok_or_else(|| {
+                    anyhow::anyhow!("SwaRingManager: no free small ring to evict big ring owner")
+                })?;
+                let seq_len = self.slot_seq_len[oi];
+                if seq_len > 0 {
+                    let (start_blk, count) = live_tail_block_range(seq_len, self.max_swa_window, self.block_size, self.tail_blocks)?;
+                    let src_base = self.ring_base[big];
+                    let src_len = self.ring_len[big];
+                    let dst_base = self.ring_base[r_free];
+                    let dst_len = self.ring_len[r_free];
+                    for b in start_blk..(start_blk + count) {
+                        let sblk = src_base + (b % src_len);
+                        let dblk = dst_base + (b % dst_len);
+                        copy_kv_blocks_d2d(&self.arena, sblk, &self.arena, dblk, 1, stream)?;
+                        if let Some(f) = extra.as_deref_mut() {
+                            f(dblk, sblk, 1)?;
+                        }
+                    }
+                }
+                self.slot_to_ring[oi] = Some(r_free);
+                self.last_row_ring.fill(None);
+                self.big_ring_free = true;
+            } else {
+                self.big_ring_free = true;
+            }
+        }
+        // Move `target_slot` onto `big` (copying its live tail blocks if it already had data).
+        if let Some(old_ring) = self.slot_to_ring[tu].take() {
+            let seq_len = self.slot_seq_len[tu];
+            if seq_len > 0 {
+                let (start_blk, count) = live_tail_block_range(seq_len, self.max_swa_window, self.block_size, self.tail_blocks)?;
+                let src_base = self.ring_base[old_ring];
+                let src_len = self.ring_len[old_ring];
+                let dst_base = self.ring_base[big];
+                let dst_len = self.ring_len[big];
+                for b in start_blk..(start_blk + count) {
+                    let sblk = src_base + (b % src_len);
+                    let dblk = dst_base + (b % dst_len);
+                    copy_kv_blocks_d2d(&self.arena, sblk, &self.arena, dblk, 1, stream)?;
+                    if let Some(f) = extra.as_deref_mut() {
+                        f(dblk, sblk, 1)?;
+                    }
+                }
+            }
+            self.free_rings.push_back(old_ring);
+        }
+        self.slot_to_ring[tu] = Some(big);
+        self.big_ring_free = false;
+        self.last_row_ring.fill(None);
+        Ok(())
+    }
+
     /// Maps `state_slot` to its active SWA ring (allocating one from `free_rings` on first use).
     pub(crate) fn bind_slot(&mut self, state_slot: i32) -> Result<usize> {
         if state_slot < 0 || state_slot == self.dummy_state_slot {
@@ -177,14 +396,21 @@ impl SwaRingManager {
         if let Some(ring) = self.slot_to_ring[idx] {
             return Ok(ring);
         }
-        let ring = self.free_rings.pop_front().ok_or_else(|| {
-            anyhow::anyhow!(
-                "SwaRingManager exhausted all {} active rings (slot={state_slot})",
-                self.num_active_rings
-            )
-        })?;
-        self.slot_to_ring[idx] = Some(ring);
-        Ok(ring)
+        if let Some(ring) = self.free_rings.pop_front() {
+            self.slot_to_ring[idx] = Some(ring);
+            return Ok(ring);
+        }
+        if let Some(big) = self.big_ring
+            && self.big_ring_free
+        {
+            self.big_ring_free = false;
+            self.slot_to_ring[idx] = Some(big);
+            return Ok(big);
+        }
+        bail!(
+            "SwaRingManager exhausted all {} active rings (slot={state_slot})",
+            self.num_active_rings
+        )
     }
 
     #[inline]
@@ -216,7 +442,11 @@ impl SwaRingManager {
                     self.slot_gen[idx] = self.bump_gen();
                     self.slot_seq_len[idx] = 0;
                     if let Some(ring) = self.slot_to_ring[idx].take() {
-                        self.free_rings.push_back(ring);
+                        if self.big_ring == Some(ring) {
+                            self.big_ring_free = true;
+                        } else {
+                            self.free_rings.push_back(ring);
+                        }
                         for cached in &mut self.last_row_ring {
                             if *cached == Some(ring) {
                                 *cached = None;
@@ -249,12 +479,20 @@ impl SwaRingManager {
         {
             let new_idx = new_slot as usize;
             if let Some(prev) = self.slot_to_ring[new_idx].replace(ring) {
-                self.free_rings.push_back(prev);
+                if self.big_ring == Some(prev) {
+                    self.big_ring_free = true;
+                } else {
+                    self.free_rings.push_back(prev);
+                }
             }
             self.slot_seq_len[new_idx] = seq_len;
             self.slot_gen[new_idx] = self.bump_gen();
         } else {
-            self.free_rings.push_back(ring);
+            if self.big_ring == Some(ring) {
+                self.big_ring_free = true;
+            } else {
+                self.free_rings.push_back(ring);
+            }
         }
     }
 
@@ -264,13 +502,14 @@ impl SwaRingManager {
         let p = pos.max(0) as usize;
         let lb = p / self.block_size;
         let off = p % self.block_size;
-        let phys_blk = ring * self.ring_blocks + (lb % self.ring_blocks);
+        let rlen = self.ring_len[ring];
+        let phys_blk = self.ring_base[ring] + (lb % rlen);
         (phys_blk * self.block_size + off) as i32
     }
 
     fn fill_bt_row(&mut self, row: usize, ring: usize, stride: usize) {
-        let base = (ring * self.ring_blocks) as i32;
-        let r = self.ring_blocks;
+        let base = self.ring_base[ring] as i32;
+        let r = self.ring_len[ring];
         let row_slice = &mut self.h_block_table[row * stride..(row + 1) * stride];
         for (lb, dst) in row_slice.iter_mut().enumerate() {
             *dst = base + (lb % r) as i32;
@@ -579,8 +818,8 @@ impl SwaRingManager {
             )?;
             let dst_base = p_idx * self.tail_blocks;
             let runs = ring_tail_runs(
-                src_ring * self.ring_blocks,
-                self.ring_blocks,
+                self.ring_base[src_ring],
+                self.ring_len[src_ring],
                 start_blk,
                 count,
             );
@@ -640,8 +879,8 @@ impl SwaRingManager {
             )?;
             let dst_base = p_idx * self.tail_blocks;
             let runs = ring_tail_runs(
-                src_ring * self.ring_blocks,
-                self.ring_blocks,
+                self.ring_base[src_ring],
+                self.ring_len[src_ring],
                 start_blk,
                 count,
             );
@@ -716,8 +955,8 @@ impl SwaRingManager {
             )?;
             let src_base = p_idx * self.tail_blocks;
             let runs = ring_tail_runs(
-                dst_ring * self.ring_blocks,
-                self.ring_blocks,
+                self.ring_base[dst_ring],
+                self.ring_len[dst_ring],
                 start_blk,
                 count,
             );

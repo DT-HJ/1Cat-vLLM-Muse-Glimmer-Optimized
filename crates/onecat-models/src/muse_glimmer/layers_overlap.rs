@@ -163,9 +163,25 @@ pub(super) fn run_layers_overlap(
 
     let num_layers = sh.layers.len();
     // DFlash-2 target-hidden taps: layer rows are final once that half's second all-reduce is done.
+    // When `num_tokens > df.tap_cap`, keep only the tail `[num_tokens - tap_cap, num_tokens)` rows.
     let tap = |layer: usize, hf: &Half, st: OnecatStream| -> Result<()> {
         if let Some((df, bufs)) = taps {
-            df.capture_target_hidden_rows(layer, &sc.d_residual, bufs, hf.r0, hf.n as usize, st)?;
+            let total = num_tokens as usize;
+            let keep_start = total.saturating_sub(df.tap_cap);
+            let h_start = hf.r0;
+            let h_end = hf.r0 + hf.n as usize;
+            let copy_start = h_start.max(keep_start);
+            if copy_start < h_end {
+                df.capture_target_hidden_rows_at(
+                    layer,
+                    &sc.d_residual,
+                    bufs,
+                    copy_start,
+                    copy_start - keep_start,
+                    h_end - copy_start,
+                    st,
+                )?;
+            }
         }
         Ok(())
     };

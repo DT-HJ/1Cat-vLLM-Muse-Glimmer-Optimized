@@ -4,6 +4,7 @@
 
 #include "paged_attn_common.cuh"
 #include "paged_attn_prefill_d128_v2.cuh"
+#include "paged_attn_prefill_d128_v5.cuh"
 
 namespace {
 
@@ -444,6 +445,9 @@ OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc, int cur_dev,
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
       if (desc->head_dim == 128) {
+        if (desc->max_q_len >= 128 && desc->block_size == 16) {
+          return launch_paged_prefill_d128_v5<8, 3, 1, false>(desc, cu_stream);
+        }
         return (desc->max_q_len >= 128)
                    ? launch_paged_prefill_d128_v2<8, 2>(desc, cu_stream)
                    : launch_paged_prefill_d128_v2<4, 2>(desc, cu_stream);

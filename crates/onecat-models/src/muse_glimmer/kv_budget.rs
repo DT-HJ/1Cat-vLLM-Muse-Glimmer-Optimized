@@ -20,6 +20,9 @@ pub(super) fn drafter_codec(c: KvCodecKind) -> KvCodecKind {
     if c == KvCodecKind::Nvfp4Planar { KvCodecKind::Fp8E4m3 } else { c }
 }
 
+/// Small-step capacity used for DFlash-2 tap/ctx sub-chunking and regular SWA rings.
+pub(super) const DECOUPLE_CAP_TOKENS: usize = 2048;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn budget_shared_kv_blocks(
     sess: &Session,
@@ -47,10 +50,20 @@ pub(super) fn budget_shared_kv_blocks(
     };
     let fixed_bytes = fixed_bytes + stage_fixed;
     let main_per_blk = (num_layers * 2 * (main_data + main_scale)).max(1);
+    let df_cap = max_step_tokens.min(DECOUPLE_CAP_TOKENS);
     // The drafter KV lives in the SWA ring pool (a fixed cost passed in `fixed_bytes`), so only
     // its scratch scales with nothing here.
     let (df_per_blk, df_scratch) = match df_meta {
-        Some(dm) => (0, dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens)),
+        Some(dm) => (
+            0,
+            dm.estimate_scratch_vram_bytes_with_caps(
+                tp,
+                df_max_batch,
+                max_step_tokens,
+                df_cap,
+                df_cap,
+            ),
+        ),
         None => (0, 0),
     };
     let per_blk = main_per_blk + df_per_blk;
